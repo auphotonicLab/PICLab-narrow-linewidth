@@ -49,6 +49,9 @@ ESA check (MEASUREMENT = 'fsw', STAGES_TO_RUN = [1, 2]) - the FSW as the RIN mea
         ref EF500 0 V:  ESA - scope = the ESA's absolute level = the error of the RIN measured with it (+ = too high)
         tee+EF500 at each DC level: ESA - scope, and the bias tee loss on the ESA vs on the scope
 
+    Prediction (MODEL_PREDICTION): the circuit model of bias_tee_model.py is drawn in the loss panel and the printout
+    gives measured - predicted per sweep (model alone: bias_tee_model_run.py).
+
 Stage 3 - DC calibration (Keithley only, pure DC from the SDG, the receiver is not measured)
     A  SDG -> Keithley directly (BNC-to-banana)                 Keithley vs 2 x SDG offset = the SDG's own DC error
     B  SDG -> bias tee, DC port -> Keithley (same cable),       Keithley vs 2 x SDG offset
@@ -84,9 +87,9 @@ import bias_tee_utils as bt
 # =============================================================================
 # Settings
 # =============================================================================
-STAGES_TO_RUN = [1, 2]        # run both together so stage 2 can use stage 1 references in memory. Stage 2 needs the Keithley. Stage 3 test DC levels of Keithley
+STAGES_TO_RUN = [3]        # run both together so stage 2 can use stage 1 references in memory. Stage 2 needs the Keithley. Stage 3 test DC levels of Keithley
                               # [3] = DC calibration only (Keithley direct vs through the bias tee), see stage 3 above.
-MEASUREMENT = 'fsw' #'scope'             # receiver: 'scope' = Siglent SDS2352X-E, 'fsw' = R&S FSW50, 'ssa' = Siglent SSA3021X
+MEASUREMENT = 'scope'             # receiver: 'scope' = Siglent SDS2352X-E, 'fsw' = R&S FSW50, 'ssa' = Siglent SSA3021X
 
 # --- instruments ---
 AFG_IP = '192.168.1.101'          # Siglent SDG6022X
@@ -98,16 +101,35 @@ SSA_IP = '192.168.1.11'           # Siglent SSA3021X
 KEITHLEY_IP = '192.168.1.151'     # Keithley 2450
 
 # --- saving ---
-SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee' #r'C:\Users\shd-photonics-inp\Documents\Jeppe_Surrow\Bias_tee'
+SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee\No1' #r'C:\Users\shd-photonics-inp\Documents\Jeppe_Surrow\Bias_tee'
 DEFAULT_SAVE_LABEL = ''           # pre-filled text in the label pop-up
 SAVE_SCREENSHOTS = True           # receiver screenshots (PNG, also embedded in the h5)
 SCREENSHOT_FREQS_HZ = [1e3, 1e5, 1e7]   # take a screenshot at these tones (set [] for none)
 SCREENSHOT_SETTLE_S = 0.5        # wait before screenshot so scope FFT display has time to update
 SPECTRA_FREQS_HZ = [1e3, 1e5, 1e7]   # tones shown in the _spectra / _fftcheck figures (must be in FREQUENCIES_HZ)
 SHOW_PLOTS = False                 # also open the plot windows at the end of each stage
+PROMPT_SOUND = True               # beep when a sweep has finished and the script waits for you (silent until the first sweep ends)
+DC_RESPONSE_FREQS_HZ = [100, 300, 1e3, 3e3, 10e3, 30e3, 100e3, 300e3, 1e6, 3e6, 10e6, 30e6]   # _dcresponse plot (nearest
+                                  # measured at every DC level; 100 / 300 Hz only with LOW_SWEEP)
+DESIGN_MIN_HZ = 1e3               # pass/fail (PASS_TOL_DB) only between DESIGN_MIN_HZ and DESIGN_MAX_HZ
+DESIGN_MAX_HZ = 10e6              # outside DESIGN_MIN_HZ ... DESIGN_MAX_HZ: dashed in the _dcresponse plot
 
 # --- signal ---
-FREQUENCIES_HZ = sorted({m * 10 ** e for e in range(3, 7) for m in (1, 2, 3, 4, 5, 6, 7, 8, 9)} | {1e7})   # 1 kHz ... 10 MHz
+FINE_SWEEP = True                # True: also FINE_SWEEP_HZ, only in the 0 V sweeps (72 extra points each), e.g. to look
+                                  # for a narrow resonance
+FINE_SWEEP_HZ = (2e6, 10e6, 0.1e6)   # start, stop, step
+_STANDARD_HZ = {m * 10 ** e for e in range(3, 8) for m in (1, 2, 3, 4, 5, 6, 7, 8, 9)} #| {10e6, 20e6, 30e6}   # 1 kHz ... 90 MHz
+FINE_ONLY_HZ = sorted({round(f) for f in np.arange(FINE_SWEEP_HZ[0], FINE_SWEEP_HZ[1] + 1, FINE_SWEEP_HZ[2])}
+                      - _STANDARD_HZ) if FINE_SWEEP else []
+LOW_SWEEP = True                 # True: also LOW_SWEEP_HZ below the design range (AC capacitor roll-off, ~3.6 dB at
+                                  # 100 Hz) at EVERY DC level - the X7R AC capacitor loses capacitance with DC bias, which
+                                  # matters here. Scope only; 9 extra points per sweep, ~30 min more for stages 1 + 2
+LOW_SWEEP_HZ = (100, 1000, 100)    # start, stop, step. Multiples of 50 Hz, >= 100 Hz: the AC also reaches the DC port here,
+                                  # and the Keithley's 20 ms reading (1 PLC) then averages whole periods of it
+LOW_ONLY_HZ = sorted({round(f) for f in np.arange(LOW_SWEEP_HZ[0], LOW_SWEEP_HZ[1] + 1, LOW_SWEEP_HZ[2])}
+                     - _STANDARD_HZ) if LOW_SWEEP else []
+ONLY_AT_0V_HZ = list(FINE_ONLY_HZ)   # measured in the 0 V sweeps only (fine sweep)
+FREQUENCIES_HZ = sorted(_STANDARD_HZ | set(FINE_ONLY_HZ) | set(LOW_ONLY_HZ))
 VPP = 0.5                         # sine amplitude, Vpp into 50 ohm (-2 dBm). Keep small, like a PD AC signal.
 # PD output into 50 ohm (PDA05CF2 / PDA10A2: 0-5 V). 0 = clean AC. DC + VPP/2 must stay <= PD_MAX_50OHM_V.
 PD_DC_LEVELS_V = [0, 0.5, 1, 2, 2.5, 3, 3.5]
@@ -129,6 +151,9 @@ STAGE3_NREAD = 20                 # stage 3: Keithley readings per DC level (aft
 STAGE3_SETTLE_S = 1.0             # stage 3: wait after changing the DC level
 SETTLE_S = 0.5                    # wait after changing the SDG
 PASS_TOL_DB = 1.0                 # flat-response criterion relative to the reference
+MODEL_PREDICTION = True           # stage 2: predicted loss from bias_tee_model.py in the report and the printout
+MODEL_CIRCUIT = {}                # changes to bias_tee_model.CIRCUIT, e.g. {'large_r_damp': 1.2e3}
+MODEL_SOURCE_OHM = 50.0           # source impedance of the prediction (SDG = 50 ohm)
 
 # --- ESA settings ('fsw' / 'ssa') ---
 ESA_REF_LEVEL_DBM = 10
@@ -137,8 +162,8 @@ ESA_ATTEN_DB = 10                 # FSW input attenuation - same as rin_measurem
 ESA_DETECTOR = 'RMS'              # FSW detector - same as rin_measurement.py
 ESA_DC_RAMP_STEP_V = 0.1          # DC-coupled ESA: DC offsets are changed in steps of this size (SDG 50 ohm convention)
 ESA_DC_RAMP_SETTLE_S = 0.05       # wait per ramp step
-SCOPE_REFERENCE_H5 = (r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee\Bias_tee_no_1_full_charac_inc_DC'
-                      r'\2026-10-16_17-23-11_stage2_data.h5')   # ESA runs are compared with this scope run ('' = no comparison)
+SCOPE_REFERENCE_H5 = (r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee\bias_tee_no1_full_charac_inc_DC_fine_sweep'
+                      r'\2026-10-27_12-53-50_stage2_data.h5')   # ESA runs are compared with this scope run ('' = no comparison)
 
 # --- scope settings ('scope') ---
 SCOPE_CH = 1

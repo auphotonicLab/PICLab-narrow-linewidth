@@ -61,7 +61,9 @@ SEQ_LIGHT, SEQ_DARK = '#86b6ef', '#0d366b'
 # =============================================================================
 
 def config_from_globals(g):
-    """All UPPER_CASE names of the runner module -> one config object."""
+    """All UPPER_CASE names of the runner module -> one config object. Its PROMPT_SOUND also switches the prompt sound."""
+    global SOUND
+    SOUND = bool(g.get('PROMPT_SOUND', SOUND))
     return SimpleNamespace(**{k: v for k, v in g.items() if k.isupper()})
 
 
@@ -75,6 +77,13 @@ def validate_config(cfg):
         raise ValueError('Set SCOPE_IP (IP address of the SDS2352X-E) in bias_tee_characterization.py')
     if not len(cfg.FREQUENCIES_HZ):
         raise ValueError('FREQUENCIES_HZ is empty')
+    low = list(getattr(cfg, 'LOW_ONLY_HZ', None) or [])
+    if low and cfg.MEASUREMENT != 'scope':
+        raise ValueError('LOW_SWEEP is for the scope only (MEASUREMENT = %r)' % cfg.MEASUREMENT)
+    bad = [f for f in low if f < 100 or f % 50]
+    if bad:
+        raise ValueError('LOW_SWEEP_HZ must be >= 100 Hz and multiples of 50 Hz (the Keithley reading, 1 PLC = 20 ms, then '
+                         'averages whole periods of the AC on the DC port), got %s' % ', '.join('%g' % f for f in bad))
     pre_mA = short_current_mA(cfg, cfg.DC_PRECHECK_OFFSET_V)
     if pre_mA > 0.5 * 1e3 * cfg.INDUCTOR_MAX_A:
         raise ValueError('DC_PRECHECK_OFFSET_V = %g V would draw %.1f mA into a short (> half of the %.0f mA inductor rating); '
@@ -106,21 +115,155 @@ def esa_settings(freq):
 
 
 PROMPT_LOG = []        # every re-wiring prompt shown to the user (saved in the h5 file)
+VERBOSE = False        # True: details are printed too (they always go to the log / h5)
+SOUND = True           # beeps after a sweep has finished (PROMPT_SOUND in the scripts); silent before the first sweep ends
+SWEEPS_DONE = 0        # sweeps finished in this run (sweep_done): prompts are silent until the first one is over
+LAST_BEEP = 0.0        # time of the last sound: a prompt right after the end-of-sweep beep does not beep again
+BEEP_GAP_S = 5.0
+
+
+def banner(kind, msg):
+    """A prompt that must not be missed: blank lines, a full-width bar, the first line after KIND."""
+    bar = ('!' if kind.startswith('SAFETY') else '#') * 78
+    lines = msg.strip('\n').splitlines()
+    print('\n\n' + bar)
+    print('  %s: %s' % (kind, lines[0].strip()))
+    for line in lines[1:]:
+        print('  ' + line.rstrip())
+    print(bar)
+
+
+def flush_input():
+    """Throw away keys pressed while the script was busy, so a stray ENTER cannot answer the next prompt."""
+    try:
+        import msvcrt                                  # Windows console
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+    except ImportError:
+        try:
+            import termios                             # Linux / macOS terminal
+            if sys.stdin.isatty():
+                termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        except Exception:
+            pass
+
+
+def sweep_done(notify=False):
+    """Call when a sweep has finished. From now on the prompts beep (you are probably not at the PC any more);
+    notify=True beeps now (end of a stage / of the whole measurement, where no prompt may follow)."""
+    global SWEEPS_DONE
+    SWEEPS_DONE += 1
+    if notify:
+        alert()
+
+
+def alert(beeps=2):
+    """Calls you to the script: beeps through the PC speakers (Windows), else the terminal bell.
+    Silent until the first sweep has finished (you start the script at the PC), and not twice within BEEP_GAP_S."""
+    global LAST_BEEP
+    if not SOUND or SWEEPS_DONE == 0 or time.time() - LAST_BEEP < BEEP_GAP_S:
+        return
+    LAST_BEEP = time.time()
+    try:
+        import winsound
+        for _ in range(beeps):
+            winsound.Beep(1000, 150)                   # 1 kHz, 150 ms
+            time.sleep(0.08)
+    except Exception:
+        try:
+            sys.__stdout__.write('\a')
+            sys.__stdout__.flush()
+        except Exception:
+            pass
+
+
+def prompt(text, beeps=2):
+    """input() without type-ahead (only what is typed after the prompt appeared counts), with a sound."""
+    flush_input()
+    alert(beeps)
+    return input(text)
 
 
 def ask(msg):
+    """Something the user must do now (re-wire, block the laser, ...): ENTER when done."""
     PROMPT_LOG.append((datetime.now().isoformat(), msg))
-    print('\n' + '=' * 78)
-    print(msg)
-    input('Press ENTER when done (Ctrl+C aborts)... ')
+    banner('ACTION', msg)
+    prompt('>>> Press ENTER when done (Ctrl+C aborts) ')
+    print()
+
+
+def ask_live(msg, readout, period_s=0.5):
+    """ask() for a step that depends on a reading (e.g. lower the light): readout() -> text is shown live on one line
+    until ENTER, because a Keithley under remote control keeps its display at the last reading of the script.
+    The live line goes to the screen only (not to the log); the last one is printed when ENTER is pressed."""
+    PROMPT_LOG.append((datetime.now().isoformat(), msg))
+    banner('ACTION', msg)
+    try:
+        import msvcrt
+    except ImportError:                                    # no live line without a Windows console
+        print('  Reading now: %s' % readout())
+        prompt('>>> Press ENTER when done (Ctrl+C aborts) ')
+        print()
+        return
+    out = getattr(sys.stdout, '_orig', sys.stdout)
+    print('  Live reading below (updates every %g s).' % period_s)
+    print('>>> Press ENTER when done (Ctrl+C aborts)')
+    flush_input()
+    alert()
+    text, done = '', False
+    while not done:
+        try:
+            text = readout()
+        except Exception as e:
+            text = 'reading failed (%s)' % str(e).splitlines()[0][:70]
+        out.write('\r  ' + text.ljust(100)[:100])
+        out.flush()
+        t0 = time.time()
+        while time.time() - t0 < period_s and not done:
+            while msvcrt.kbhit():
+                c = msvcrt.getwch()
+                if c == '\x03':
+                    raise KeyboardInterrupt
+                done = done or c in '\r\n'
+            time.sleep(0.05)
+    out.write('\n')
+    print('  Last reading: %s\n' % text.strip())
+
+
+def warn(msg):
+    """A warning that stands out from the running output."""
+    print('\n  WARNING: %s\n' % msg)
+
+
+def detail(msg):
+    """Information that is only needed when checking a run: always in the log, on screen only with VERBOSE."""
+    if VERBOSE:
+        print(msg)
+    elif isinstance(sys.stdout, Tee):
+        sys.stdout.log_only(msg + '\n')
+
+
+class quiet:
+    """with quiet(): ... -> what is printed inside (e.g. the Lab_control 'is alive' lines) goes to the log only."""
+
+    def __enter__(self):
+        self.t = sys.stdout if isinstance(sys.stdout, Tee) and not VERBOSE else None
+        if self.t:
+            self.t.console = False
+        return self
+
+    def __exit__(self, *exc):
+        if self.t:
+            self.t.console = True
+        return False
 
 
 def confirm_yes(msg):
     """Safety question that needs the typed word 'yes' (ENTER alone is not enough); anything else aborts."""
     PROMPT_LOG.append((datetime.now().isoformat(), msg))
-    print('\n' + '=' * 78)
-    print(msg)
-    ans = input("Type 'yes' + ENTER to confirm (anything else aborts): ").strip().lower()
+    banner('SAFETY CHECK', msg)
+    ans = prompt(">>> Type 'yes' + ENTER to confirm (anything else aborts): ", beeps=3).strip().lower()
+    print()
     PROMPT_LOG.append((datetime.now().isoformat(), 'answer: %r' % ans))
     if ans != 'yes':
         raise RuntimeError('Not confirmed (answer %r) - the ESA stays AC-coupled, aborting.' % ans)
@@ -131,10 +274,15 @@ class Tee:
 
     def __init__(self):
         self.lines, self._buf, self._orig = [], '', sys.stdout
+        self.console = True                    # False: to the log only (see quiet / detail)
         sys.stdout = self
 
     def write(self, text):
-        self._orig.write(text)
+        if self.console:
+            self._orig.write(text)
+        return self.log_only(text)
+
+    def log_only(self, text):
         self._buf += text
         while '\n' in self._buf:
             line, self._buf = self._buf.split('\n', 1)
@@ -175,7 +323,7 @@ def ask_label(save_folder, default_label, title='Bias tee characterization'):
     except Exception as e:
         print('(pop-up not available: %s)' % e)
         print(prompt)
-        label = input('Label [%s]: ' % default_label).strip() or default_label
+        label = prompt('Label [%s]: ' % default_label).strip() or default_label
     return label
 
 
@@ -660,9 +808,16 @@ class Setup:
         f_on = None                                                 # frequency while the output is on
         try:
             first = True
+            only_0v = getattr(cfg, 'ONLY_AT_0V_HZ', None)
+            only_0v = getattr(cfg, 'FINE_ONLY_HZ', ()) if only_0v is None else only_0v      # older configs
+            fine_only = {round(f) for f in only_0v} if abs(offset) > 0 else set()    # fine sweep: 0 V only
+            if fine_only:
+                print('  [%s] fine-sweep points skipped at this DC level (%d)' % (label, len(fine_only)))
             for i, f in enumerate(freqs):
                 if f < fmin:
                     print('  [%s] %10.0f Hz  skipped (minimum %g Hz)' % (label, f, fmin))
+                    continue
+                if round(f) in fine_only:
                     continue
                 # configure (output still OFF on the first point; with ramp it is switched on at 0 V offset)
                 self.set_tone(f, vpp, 0.0 if (first and ramp) else offset)
@@ -718,6 +873,7 @@ class Setup:
             self.afg_output_off()
             res['t_end'] = datetime.now().isoformat()
             self.stage_sweeps.append(res)
+        sweep_done()
         return res
 
     def close(self):
@@ -781,6 +937,13 @@ def tee_isolation_wiring_text(cfg, rx_text, dc_levels=(0,)):
 _live_figs = {}   # stage title -> figure number
 
 
+def _fin(f, y):
+    """Only the measured points (lines stay connected over skipped / fine-sweep-only frequencies)."""
+    f, y = np.asarray(f, float), np.asarray(y, float)
+    ok = np.isfinite(y)
+    return f[ok], y[ok]
+
+
 def _plot_live(cfg, sweeps, title):
     """Non-blocking power-vs-frequency window that updates after each sweep completes."""
     try:
@@ -804,7 +967,7 @@ def _plot_live(cfg, sweeps, title):
             else:
                 c, m = CATEGORICAL[i % len(CATEGORICAL)], MARKERS[i % len(MARKERS)]
             ls = _GROUP_LS.get(grp, '-')
-            ax.plot(r['freq'], r['p_dbm'], ls, color=c, marker=m, ms=4, lw=1.4, label=r['label'])
+            ax.plot(*_fin(r['freq'], r['p_dbm']), ls, color=c, marker=m, ms=4, lw=1.4, label=r['label'])
         ax.axhline(expected_dbm(cfg.VPP), color=MUTED, ls=':', lw=1.0,
                    label='ideal (%.2f dBm)' % expected_dbm(cfg.VPP))
         ax.set_xscale('log')
@@ -1037,29 +1200,33 @@ def _dc_pass(S, part, levels, through_tee):
                   % (part, lvl, exp, mean, vals.std(), 1e3 * (mean - exp), 100 * (mean / exp - 1) if exp else np.nan))
     finally:
         S.afg_output_off()
+    sweep_done()
 
 
 def stage3(S):
-    """DC calibration of the DC path: what does the Keithley read for a known DC, directly and through the bias tee?
-         3-A  SDG -> Keithley directly                  (no bias tee)
-         3-B  SDG -> bias tee AC+DC input, DC port -> Keithley, AC port -> EF500 -> receiver (as stage 2-A)
-       Pure DC from the SDG (no AC). Expected reading: DC_AT_TEE_FACTOR (2) x offset. A-B removes the SDG's own offset
-       error (the same SDG levels are used in both), so 'tee - direct' is the effect of the bias tee on the DC reading."""
+    """DC calibration of the DC path: what does the Keithley read for a known DC, through the bias tee and directly?
+         3-A  SDG -> bias tee AC+DC input, DC port -> Keithley (the wiring of stage 2: nothing to change after it)
+         3-B  SDG -> Keithley directly                  (no bias tee; the same BNC-to-banana cable)
+       Pure DC from the SDG (no AC). Expected reading: DC_AT_TEE_FACTOR (2) x offset. The difference removes the SDG's
+       own offset error (the same SDG levels are used in both), so 'tee - direct' is the effect of the bias tee on the
+       DC reading. The order does not matter for the result; through the tee first saves one re-wiring after stage 2."""
     cfg = S.cfg
     levels = sorted(set(float(l) for l in cfg.PD_DC_LEVELS_V))
     S.stage3_rows = {'direct': [], 'tee': []}
     if not S.is_scope:                     # the receiver is not measured here: keep an ESA AC-coupled (DC-safe)
         S.set_rx_coupling('AC')
         S.dc_block_confirmed = False
-    ask('STAGE 3-A (DC calibration: SDG directly into the Keithley)\n'
-        '  Bias tee NOT connected.\n'
-        '  SDG CH%d (50 ohm mode)  ->  BNC-to-banana cable  ->  Keithley 2450 FRONT  HI (centre) / LO (shield)\n'
+    ask('STAGE 3-A (DC calibration: through the bias tee)\n'
+        '  Straight after stage 2: change NOTHING.\n' + tee_wiring_text(cfg, S.rx_text, levels, cpl=_cpl_text(S)) +
+        '  The receiver is not measured in this stage: on the scope the AC port may also stay directly on it (as in\n'
+        '  stage 2-B) or go to a 50 ohm terminator - the bias tee blocks the DC. With an ESA keep the EF500 at its input.\n'
+        '  Use a BNC-to-banana cable to the Keithley: the SAME cable goes onto the SDG in 3-B.')
+    _dc_pass(S, 'tee', levels, through_tee=True)
+    ask('STAGE 3-B (DC calibration: SDG directly into the Keithley)\n'
+        '  Take the BNC-to-banana cable OFF the bias tee DC output (the SDG output is off). Bias tee NOT connected.\n'
+        '  SDG CH%d (50 ohm mode)  ->  the SAME BNC-to-banana cable  ->  Keithley 2450 FRONT  HI (centre) / LO (shield)\n'
         '  Pure DC, levels %s V -> the Keithley should read ~%g x these.' % (cfg.AFG_CH, levels, cfg.DC_AT_TEE_FACTOR))
     _dc_pass(S, 'direct', levels, through_tee=False)
-    ask('STAGE 3-B (DC calibration: through the bias tee)\n' + tee_wiring_text(cfg, S.rx_text, levels, cpl=_cpl_text(S)) +
-        '  Use the SAME BNC-to-banana cable as in 3-A, now on the bias tee DC output.\n'
-        '  The receiver is not measured in this stage (a 50 ohm terminator on the EF500 is fine too).')
-    _dc_pass(S, 'tee', levels, through_tee=True)
     return {'stage': 3, 'title': 'Stage 3: DC calibration, SDG -> Keithley direct vs through the bias tee', 'rows': S.stage3_rows}
 
 
@@ -1188,6 +1355,7 @@ def run_dc_stage(S, run_folder, base, label):
     with open(os.path.join(run_folder, base + '_log.txt'), 'w', encoding='utf-8') as fh:
         fh.write('\n'.join(S.tee.lines[S.log_idx:]) + '\n')
     print('\nStage 3 saved in %s' % run_folder)
+    sweep_done(notify=True)
     return res
 
 
@@ -1199,22 +1367,43 @@ def sweep_by_key(res):
     return {r['key']: r for r in res['sweeps']}
 
 
+def model_loss(cfg, freq, sweep, ref):
+    """Predicted loss (dB, positive) of a stage 2 sweep vs its no-tee reference from bias_tee_model.py, or None."""
+    grp = sweep.get('sweep_group', '')
+    if (not getattr(cfg, 'MODEL_PREDICTION', True) or grp not in ('tee_iso', 'tee_block')
+            or ref.get('sweep_group') not in ('ref_dc', 'ref_ac')):    # tee vs tee (other DC level): no prediction
+        return None
+    try:
+        import bias_tee_model as btm
+    except ImportError:
+        return None
+    c = dict(btm.CIRCUIT, **(getattr(cfg, 'MODEL_CIRCUIT', None) or {}))
+    return btm.stage2_prediction(np.asarray(freq, float), c, float(getattr(cfg, 'MODEL_SOURCE_OHM', 50.0)),
+                                 with_ef500=(grp == 'tee_block'))
+
+
 def summarise(cfg, res):
     """Print + return pass/fail of every (sample - reference) pair."""
     by = sweep_by_key(res)
     out = []
-    print('\n' + res['what'] + ':')
+    f_lo, f_hi = float(getattr(cfg, 'DESIGN_MIN_HZ', 0.0)), float(getattr(cfg, 'DESIGN_MAX_HZ', np.inf))
+    hz = lambda f: '%g %s' % (f / _hz_unit(f)[0], _hz_unit(f)[1]) if 0 < f < np.inf else ('0 Hz' if f <= 0 else 'inf')
+    print('\n' + res['what'] + ':' + ('   (pass/fail %s - %s)' % (hz(f_lo), hz(f_hi)) if f_lo > 0 or np.isfinite(f_hi) else ''))
     for skey, rkey in res['pairs']:
         s, r = by[skey], by[rkey]
         d = s['p_dbm'] - r['p_dbm']
-        fin = np.isfinite(d)
-        worst = float(np.nanmax(np.abs(d))) if fin.any() else float('nan')
+        fin = np.isfinite(d) & (s['freq'] >= f_lo * 0.999) & (s['freq'] <= f_hi * 1.001)    # pass/fail: design range
+        worst = float(np.nanmax(np.abs(d[fin]))) if fin.any() else float('nan')
         ok = bool(fin.any() and worst <= cfg.PASS_TOL_DB)
-        below3 = s['freq'][np.where(fin & (d < -3))[0]]
-        print('  %-28s worst |dev| = %.2f dB -> %s%s' % (
+        below3 = s['freq'][np.where(np.isfinite(d) & (d < -3))[0]]
+        m = model_loss(cfg, s['freq'], s, r)
+        dm = -d - m if m is not None else None                     # loss measured - predicted (+ = more loss)
+        print('  %-28s worst |dev| = %.2f dB -> %s%s%s' % (
             s['label'], worst, 'PASS' if ok else 'CHECK',
+            ('   loss vs model: %+.2f ... %+.2f dB' % (np.nanmin(dm), np.nanmax(dm))) if dm is not None else '',
             ('   (< -3 dB at %s Hz)' % ', '.join('%g' % f for f in below3)) if len(below3) else ''))
-        out.append({'sample': skey, 'reference': rkey, 'delta_db': d, 'worst_abs_db': worst, 'passed': ok})
+        out.append({'sample': skey, 'reference': rkey, 'delta_db': d, 'worst_abs_db': worst, 'passed': ok,
+                    'model_db': None if m is None else -m})
     if res['monitor_dc']:
         print('\nDC level  expected   Keithley (mean over sweep)')
         for r in res['sweeps']:
@@ -1296,7 +1485,7 @@ def make_report(cfg, res, base_path, show=False):
         ax1, ax2 = axes[0], axes[1]
         for r in res['sweeps']:
             c, m, ls = sty[r['key']]
-            ax1.plot(r['freq'], r['p_dbm'], ls, color=c, marker=m, ms=5, lw=1.6, label=r['label'])
+            ax1.plot(*_fin(r['freq'], r['p_dbm']), ls, color=c, marker=m, ms=5, lw=1.6, label=r['label'])
         ax1.axhline(expected_dbm(cfg.VPP), color=MUTED, ls=':', lw=1.0, label='ideal (%.2f dBm)' % expected_dbm(cfg.VPP))
         ax1.set_ylabel('Tone power at receiver (dBm)')
         ax1.set_title(res['title'] + '   [' + RECEIVER_NAMES[cfg.MEASUREMENT] + ']', loc='left', color=INK, fontsize=11)
@@ -1308,9 +1497,26 @@ def make_report(cfg, res, base_path, show=False):
         for skey, rkey in res['pairs']:
             s, r = by[skey], by[rkey]
             c, m, ls = sty[skey]
-            ax2.plot(s['freq'], s['p_dbm'] - r['p_dbm'], ls, color=c, marker=m, ms=5, lw=1.6,
+            ax2.plot(*_fin(s['freq'], s['p_dbm'] - r['p_dbm']), ls, color=c, marker=m, ms=5, lw=1.6,
                      label='%s − %s' % (s['label'], r['label']))
             ref_labels.add(r['label'])
+        shown = set()
+        for skey, rkey in res['pairs']:                              # model prediction, once per comparison type
+            s = by[skey]
+            grp = s.get('sweep_group', '')
+            if grp in shown:
+                continue
+            fm = np.logspace(np.log10(min(s['freq'])), np.log10(max(s['freq'])), 400)
+            m = model_loss(cfg, fm, s, by[rkey])
+            if m is not None:
+                shown.add(grp)
+                ax2.plot(fm, -m, color=INK, ls='--' if grp == 'tee_iso' else '-', lw=1.2,
+                         label='model (bias_tee_model.py): %s' % ('tee only' if grp == 'tee_iso' else 'tee+EF500'))
+        dd = [by[sk]['p_dbm'] - by[rk]['p_dbm'] for sk, rk in res['pairs']]
+        dd = np.concatenate(dd)[np.isfinite(np.concatenate(dd))] if dd else np.array([])
+        lo = min(dd.min() if dd.size else 0, -cfg.PASS_TOL_DB)
+        hi = max(dd.max() if dd.size else 0, cfg.PASS_TOL_DB)
+        ax2.set_ylim(lo - 0.08 * (hi - lo), hi + 0.08 * (hi - lo))   # measured data and band; a model resonance may clip
         ax2.axhspan(-cfg.PASS_TOL_DB, cfg.PASS_TOL_DB, color=GRID, alpha=0.7, lw=0)
         ax2.axhline(0, color=AXIS, lw=0.8)
         ax2.set_ylabel('Insertion loss (dB)\n(grey band = ±%.4g dB pass/fail)' % cfg.PASS_TOL_DB)
@@ -1322,7 +1528,7 @@ def make_report(cfg, res, base_path, show=False):
                 if not np.isfinite(r['v_dc']).any():
                     continue
                 c, m, ls = sty[r['key']]
-                ax3.plot(r['freq'], r['v_dc'], ls, color=c, marker=m, ms=5, lw=1.6, label=r['label'])
+                ax3.plot(*_fin(r['freq'], r['v_dc']), ls, color=c, marker=m, ms=5, lw=1.6, label=r['label'])
                 ax3.axhline(cfg.DC_AT_TEE_FACTOR * r['offset'], color=c, ls=':', lw=0.9)
             ax3.set_ylabel('DC port voltage (V) [Keithley]\n(dotted = expected: %g × SDG offset)' % cfg.DC_AT_TEE_FACTOR)
             if not large:
@@ -1334,7 +1540,7 @@ def make_report(cfg, res, base_path, show=False):
                 if not np.isfinite(sdc).any():
                     continue
                 c, m, ls = sty[r['key']]
-                ax_sdc.plot(r['freq'], sdc, ls, color=c, marker=m, ms=5, lw=1.6, label=r['label'])
+                ax_sdc.plot(*_fin(r['freq'], sdc), ls, color=c, marker=m, ms=5, lw=1.6, label=r['label'])
                 ax_sdc.axhline(0, color=AXIS, lw=0.8)
             ax_sdc.set_ylabel('AC port DC voltage (V) [scope]\n(0 = ideal DC isolation)')
             if not large:
@@ -1345,7 +1551,7 @@ def make_report(cfg, res, base_path, show=False):
                     if not np.isfinite(r[key]).any():
                         continue
                     c, m, ls = sty[r['key']]
-                    ax.plot(r['freq'], r[key], ls, color=c, marker=m, ms=5, lw=1.6, label=r['label'])
+                    ax.plot(*_fin(r['freq'], r[key]), ls, color=c, marker=m, ms=5, lw=1.6, label=r['label'])
                 ax.set_ylabel('%s harmonic (dBc)\n(floor = scope noise)' % name)
         for ax in axes:
             ax.set_xscale('log')
@@ -1719,6 +1925,10 @@ def write_stage_h5(path, cfg, S, label, res, comparisons):
         for c in comparisons:
             g = cg2.create_group(c['sample'])
             g.create_dataset('delta_dB', data=c['delta_db'])
+            if c.get('model_db') is not None:                        # bias_tee_model.py prediction, same sign
+                g.create_dataset('model_dB', data=c['model_db'])
+                g.attrs['model_circuit_json'] = json.dumps(dict(getattr(cfg, 'MODEL_CIRCUIT', None) or {}))
+                g.attrs['model_source_ohm'] = float(getattr(cfg, 'MODEL_SOURCE_OHM', 50.0))
             g.attrs['reference'] = c['reference']
             g.attrs['worst_abs_dB'] = c['worst_abs_db']
             g.attrs['passed'] = c['passed']
@@ -1789,8 +1999,11 @@ def make_all_spectra_report(cfg, res, base_path, show=False):
             plt.close(fig)
 
 
+DC_RESPONSE_FREQS_HZ = [1e3, 3e3, 10e3, 30e3, 100e3, 300e3, 1e6, 3e6, 10e6, 30e6]   # default of the DC-response plot
+
+
 def make_dc_response_report(cfg, res, base_path, show=False):
-    """Stage 1 and 2: AC power change vs DC bias level for a selection of frequencies.
+    """Stage 1 and 2: AC power change vs DC bias level at DC_RESPONSE_FREQS_HZ (nearest measured at every level).
 
     One subplot per group (ref_dc, ref_ac, tee_block, tee_iso) — only present groups are shown.
     X-axis: SDG offset (V into 50 Ω).  Y-axis: ΔP vs 0 V sweep (dB).
@@ -1812,15 +2025,10 @@ def make_dc_response_report(cfg, res, base_path, show=False):
     if not groups:
         return
 
-    # Representative frequencies: at most 10, spread across first group's finite points
-    first_sweeps = groups[0][1]
-    freqs = np.array(cfg.FREQUENCIES_HZ)
-    idx_all = np.where(np.isfinite(first_sweeps[0]['p_dbm']))[0]
-    if len(idx_all) == 0:
-        return
-    step = max(1, len(idx_all) // 10)
-    plot_idx = idx_all[::step]
-    colors = _seq_colors(len(plot_idx))
+    freqs = np.array(cfg.FREQUENCIES_HZ, float)
+    want = getattr(cfg, 'DC_RESPONSE_FREQS_HZ', DC_RESPONSE_FREQS_HZ)
+    design_max = float(getattr(cfg, 'DESIGN_MAX_HZ', 10e6))
+    design_min = float(getattr(cfg, 'DESIGN_MIN_HZ', 0.0))
 
     with plt.rc_context({'pdf.fonttype': 42, 'font.family': 'sans-serif', 'font.size': 9}):
         fig, axes = plt.subplots(len(groups), 1, figsize=(9, 3.8 * len(groups) + 0.8),
@@ -1829,12 +2037,16 @@ def make_dc_response_report(cfg, res, base_path, show=False):
         for ax, (grp_title, grp_sweeps) in zip(axes[:, 0], groups):
             dc = np.array([r['offset'] for r in grp_sweeps])
             ref_p = grp_sweeps[0]['p_dbm']   # 0 V sweep as reference
-            for fi, c in zip(plot_idx, colors):
+            ok = np.where(np.all([np.isfinite(r['p_dbm']) for r in grp_sweeps], axis=0))[0]   # not fine-sweep-only
+            idx = sorted({int(ok[np.argmin(np.abs(np.log(freqs[ok] / f)))]) for f in want if f <= freqs.max() * 1.01}
+                         if len(ok) else [])
+            for fi, c in zip(idx, _seq_colors(len(idx))):
                 f0 = freqs[fi]
                 scale, unit = _hz_unit(f0)
+                out = f0 > design_max * 1.01 or f0 < design_min * 0.99
                 delta = np.array([r['p_dbm'][fi] for r in grp_sweeps]) - ref_p[fi]
-                ax.plot(dc, delta, '-o', color=c, ms=4, lw=1.4,
-                        label='%.4g %s' % (f0 / scale, unit))
+                ax.plot(dc, delta, '--o' if out else '-o', color=c, ms=4, lw=1.4, mfc='none' if out else c,
+                        label='%.4g %s%s' % (f0 / scale, unit, ' (outside design range)' if out else ''))
             ax.axhline(0, color=AXIS, lw=0.8)
             ax.set_ylabel('\u0394P vs 0 V (dB)\n' + grp_title)
             ax.legend(fontsize=7, frameon=False, labelcolor=INK2, ncol=2)
@@ -2188,4 +2400,5 @@ def run_stage(S, stage, run_folder, label):
     print('\nStage %d saved in %s' % (stage, run_folder))
     with open(os.path.join(run_folder, base + '_log.txt'), 'w', encoding='utf-8') as fh:
         fh.write('\n'.join(S.tee.lines[S.log_idx:]) + '\n')
+    sweep_done(notify=True)
     return res

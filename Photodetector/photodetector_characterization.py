@@ -20,6 +20,19 @@ Output (in SAVE_FOLDER): <timestamp>_<DUT>_<wavelength>_<load>.h5 / .png / .csv
     .h5   everything: raw data, dark readings, every setting, instrument read-backs, results,
           console log, script sources and the figure (layout in write_h5; read back with load_h5)
     .csv  plain-text copy of the raw sweep (written before the analysis, in case it fails)
+
+Keithley: KEITHLEY = '2450' (LAN) or '2401' (RS-232, Bias_tee/rin_utils.py driver; free while the 2450 is used elsewhere)
+
+Keithley safety (bias tee DC port or any other sensitive load on the Keithley input)
+    A reset (*RST) briefly leaves the 2450 in its NORMAL output-off state = 0 V source with a current limit, i.e. a
+    near SHORT across HI / LO. With the bias tee DC port connected that current flows through the bias tee inductor
+    (rating 9 mA). So, as in the RIN / AM scripts:
+      - a 2450 that is already a 0 A / high-Z voltmeter (source CURR 0 A, output-off state HIGH-Z) is NOT reset;
+      - otherwise the script stops before the reset and asks you to UNPLUG the cables from the Keithley input
+        (ENTER when done), resets, checks the high-Z state and asks you to reconnect;
+      - at the end the output is only switched off when the output-off state is HIGH-Z (relay open), otherwise it
+        stays on as a 0 A voltmeter.
+    RESET_KEITHLEY_EVERY_START = True forces the reset (always with the unplug question).
 """
 
 import os
@@ -35,22 +48,31 @@ import matplotlib.pyplot as plt
 import h5py
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lab-control'))
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'Bias_tee'))
 import Lab_control as pic
+import rin_utils as rin                              # Keithley2401 driver + DC_METERS (SCPI differences of 2450 / 2401)
 from TLPM import TLPM
 
 # =============================================================================
 # Settings
 # =============================================================================
-DUT_NAME        = 'HP11982A' #PDA05CF2_SM1FCA2_DET2_no_splitting'     # default only: the script asks for the DUT (and TIA gain) every run
+DUT_NAME        = 'PDA10D2_SM1FCA2' #PDA05CF2_SM1FCA2_DET2_no_splitting'     # default only: the script asks for the DUT (and TIA gain) every run
 WAVELENGTH_NM   = 1550
 LOAD            = 'HiZ'          # 'HiZ' or '50ohm' (50 ohm feed-through/T-splitter + 50 Ohm terminator at the Keithley input)
-TIA_GAIN        = 10e3           # default V/A for this load (PDA05CF2: 10 kV/A Hi-Z, 5 kV/A 50 ohm), None to skip
+TIA_GAIN        = None           # default V/A for this load (PDA05CF2: 10 kV/A Hi-Z, 5 kV/A 50 ohm), None to skip. PDA10D2: type
+                                 # the V/A of the gain setting you use (Hi-Z value in its data sheet) in the pop-up
  
-SPLIT_RATIO         = 0.9598#2653 #289 #955 #1.0        # P(DUT arm) / P(monitor arm) #Measured from handheld powermeter: Photodetector arm: 1.214, 0.8706, 0.4007, 0.1881, 0.0982 powermeter arm: 4.187, 3.015, 1.372, 0.6488, 0.3442  # Measured from M01246265 Photodetector arm: 1.537 mW, 1.126mW, 0.805 mW, 0.3827, 0.2011. Powermeter arm: 1.607 mW, 1.186mW, 0.842mW, 0.4001, 0.2103
+SPLIT_RATIO         =  0.8953#0.8781 #0.349861 #0.9598#2653 #289 #955 #1.0        # P(DUT arm) / P(monitor arm) #Measured from handheld powermeter: Photodetector arm: 1.214, 0.8706, 0.4007, 0.1881, 0.0982 powermeter arm: 4.187, 3.015, 1.372, 0.6488, 0.3442  # Measured from M01246265 Photodetector arm: 1.537 mW, 1.126mW, 0.805 mW, 0.3827, 0.2011. Powermeter arm: 1.607 mW, 1.186mW, 0.842mW, 0.4001, 0.2103
 MEASURE_SPLIT_RATIO = False
 
 PM_SERIAL       = 'M01246265' #'P0024530'
-KEITHLEY_IP     = '192.168.1.151'
+KEITHLEY        = '2450'         # DC voltmeter on the detector: '2450' (LAN, KEITHLEY_IP) or '2401' (RS-232, below). The 2401
+                                 # leaves the 2450 free for bias_tee_characterization.py
+KEITHLEY_IP     = '192.168.1.151'    # 2450 only
+KEITHLEY_2401_PORT = 'COM11'     # 2401 only: USB-RS232 adapter (CH340), '' = ask
+KEITHLEY_2401_BAUD = 57600       # as set on the 2401 (MENU -> COMMUNICATION -> RS-232); the other rates are tried as well
+KEITHLEY_VLIM_V = 20             # voltage limit of the 0 A source (above the detector maximum)
+RESET_KEITHLEY_EVERY_START = False   # True: always reset the 2450 (always asks you to unplug first)
 NPLC            = 1              # Keithley integration, 1 PLC = 20 ms
 PM_AVG_TIME     = 0.02           # s, same window as the Keithley
 
@@ -191,11 +213,84 @@ def connect():
     pm.PDinstr.setAvgTime(c_double(PM_AVG_TIME))     # set once (GetPower() re-sets it every call)
     run_record['power_meter'] = power_meter_info(pm, pm_serial, dict(found).get(pm_serial, ''))
 
-    k = pic.DC_KEITHLEY_2450(GPIB_interface=-1, IP_address=KEITHLEY_IP)
-    k.SetHighZVoltmeter(vlim=20, nplc=NPLC)          # source 0 A, measure V, autorange
-    k.SwitchOn()
+    if KEITHLEY == '2401':
+        k = rin.Keithley2401(KEITHLEY_2401_PORT, KEITHLEY_2401_BAUD)
+        print('Keithley 2401 on %s, %d baud' % (k.resource, k.baud))
+    elif KEITHLEY == '2450':
+        k = pic.DC_KEITHLEY_2450(GPIB_interface=-1, IP_address=KEITHLEY_IP)
+    else:
+        sys.exit("KEITHLEY must be '2450' or '2401', got %r" % (KEITHLEY,))
+    prepare_keithley(k)
     run_record['keithley'] = keithley_info(k)
     return pm, k
+
+
+def warn(msg):
+    """Safety warning as in the bias tee scripts: ENTER when done (Ctrl+C aborts)."""
+    print('\n' + '=' * 78 + '\n' + msg)
+    wait_enter('Press ENTER when done (Ctrl+C aborts)... ')
+
+
+def keithley_highz_problems(k):
+    """What is not right for a 0 A / high-Z voltmeter (empty list = safe to keep without a reset)."""
+    bad = []
+
+    def check(q, ok, text):
+        try:
+            r = k.instr.query(q).strip().strip('"').upper()
+            if not ok(r):
+                bad.append('%s (%s = %s)' % (text, q, r))
+        except Exception as e:
+            bad.append('%s: no answer (%s)' % (q, e))
+            try:
+                k.instr.clear()
+            except Exception:
+                pass
+    m = rin.DC_METERS[KEITHLEY]                       # the SCPI that differs between the 2450 and the 2401
+    check(':SOUR:FUNC?', lambda r: r.startswith('CURR'), 'source function is not CURRENT')
+    check(':SOUR:CURR?', lambda r: float(r) == 0.0, 'source current is not 0 A')
+    check(m['vlim_query'], lambda r: float(r) >= KEITHLEY_VLIM_V - 1e-3, 'voltage limit is below %g V' % KEITHLEY_VLIM_V)
+    check(m['smod_query'], lambda r: r.startswith('HIMP'), 'output-off state is not HIGH-Z')
+    check(':SENS:FUNC?', lambda r: 'VOLT' in r, 'measure function is not VOLTAGE')
+    check(m['rsen_query'], lambda r: r in ('0', 'OFF'), '4-wire sense is on')
+    if KEITHLEY == '2401':
+        check(':SOUR:CLE:AUTO?', lambda r: r in ('0', 'OFF'), 'automatic output-off is on')
+    return bad
+
+
+def prepare_keithley(k):
+    """0 A / high-Z voltmeter WITHOUT a reset when it already is one; otherwise unplug -> reset -> reconnect."""
+    bad = keithley_highz_problems(k)
+    reset = bool(bad) or RESET_KEITHLEY_EVERY_START
+    if not reset:
+        print('Keithley: already a 0 A / high-Z voltmeter -> NOT reset, the cables stay connected.')
+    else:
+        why = ('is NOT in high-Z voltmeter mode:\n' + '\n'.join('      - ' + b for b in bad)) if bad else \
+              'is reset to a known state (RESET_KEITHLEY_EVERY_START = True).'
+        warn('Keithley %s %s\n'
+             '  During the reset (*RST) its output-off state is briefly NORMAL (= near short), so UNPLUG the\n'
+             '  cables from the Keithley input (bias tee DC port / detector) now.' % (KEITHLEY, why))
+        k.SetHighZVoltmeter(vlim=KEITHLEY_VLIM_V, nplc=NPLC)    # *RST, 0 A source, measure V, off-state HIGH-Z
+    for cmd in rin.DC_METERS[KEITHLEY]['measure_setup']:  # measurement-only settings, no effect on the impedance;
+        k.instr.write(cmd % {'nplc': NPLC})           # no reset: clear what would falsify the reading (range auto, REL, averaging)
+    k.AssertHighZ()                                   # raises if not 0 A / HIGH-Z off-state
+    k.SwitchOn()                                      # 0 A source on = voltmeter
+    run_record['keithley_reset'] = reset
+    if reset:
+        warn('Keithley %s is now a 0 A / high-Z voltmeter.\n' % KEITHLEY +
+             '  Reconnect:  detector / bias tee DC output  ->  Keithley HI / LO.')
+
+
+def release_keithley(k):
+    """End of the run: switch the output off only if that opens the relay (HIGH-Z off-state)."""
+    try:
+        if keithley_highz_problems(k):
+            print('WARNING: Keithley is not in the high-Z state any more - output left ON as it is. '
+                  'Unplug the cables before touching the Keithley.')
+        else:
+            k.SwitchOff()                             # HIGH-Z off-state: relay opens
+    finally:
+        k.CloseConnection()
 
 
 def power_meter_info(pm, serial, model):
@@ -225,10 +320,9 @@ def power_meter_info(pm, serial, model):
 
 
 def keithley_info(k):
-    """Identity and read-back settings of the Keithley 2450 (for the h5 file)."""
-    d = {}
-    for q in ('*IDN?', ':SOUR:FUNC?', ':SOUR:CURR?', ':SOUR:CURR:VLIM?', ':SENS:FUNC?', ':SENS:VOLT:NPLC?',
-              ':SENS:VOLT:RANG:AUTO?', ':SENS:VOLT:RANG?', ':SENS:VOLT:RSEN?', ':OUTP:CURR:SMOD?', ':OUTP?'):
+    """Identity and read-back settings of the Keithley (2450 or 2401, for the h5 file)."""
+    d = {'model': KEITHLEY}
+    for q in rin.DC_METERS[KEITHLEY]['queries']:
         try:
             d[q] = k.instr.query(q).strip()
         except Exception as e:
@@ -243,7 +337,7 @@ def read_power(pm):
 
 
 def read_voltage(k):
-    return float(k.instr.query('READ?'))
+    return float(k.instr.query('READ?').split(',')[0])    # one value (the 2401 is set to VOLT only: FORM:ELEM VOLT)
 
 
 def readings(fn, n):
@@ -493,7 +587,7 @@ def write_h5(path, cfg, t, P_pm, V, dark, ratio, run, analysis=None, png=None, l
         hf.attrs['load'] = str(cfg['LOAD'])
         hf.attrs['tia_gain_V_per_A'] = _attr(cfg['TIA_GAIN'])
         hf.attrs['split_ratio'] = float(ratio)
-        for key in ('start', 'sweep_start', 'sweep_end', 'stop_reason', 'analysis_error'):
+        for key in ('start', 'sweep_start', 'sweep_end', 'stop_reason', 'analysis_error', 'keithley_reset'):
             if key in run:
                 hf.attrs[key] = str(run[key])
         for k, v in (extra or {}).items():
@@ -503,7 +597,7 @@ def write_h5(path, cfg, t, P_pm, V, dark, ratio, run, analysis=None, png=None, l
         for name, arr, unit in (('t_s', t, 's since the sweep start'), ('P_pm_W', P_pm, 'W, monitor arm, mean of before/after'),
                                 ('P_pm_before_W', run.get('P_pm_before_W'), 'W, monitor arm, read just before V'),
                                 ('P_pm_after_W', run.get('P_pm_after_W'), 'W, monitor arm, read just after V'),
-                                ('V_V', V, 'V, Keithley 2450 reading of the detector output (dark not subtracted)')):
+                                ('V_V', V, 'V, Keithley reading of the detector output (dark not subtracted)')):
             if arr is not None and len(arr):
                 g.create_dataset(name, data=np.asarray(arr, float)).attrs['unit'] = unit
 
@@ -617,7 +711,7 @@ if __name__ == '__main__':
         dark = measure_dark(pm, k)
         t, P_pm, V = sweep(pm, k, dark, ratio)
     finally:
-        k.SwitchOff(); k.CloseConnection(); pm.closeConnection()
+        release_keithley(k); pm.closeConnection()
     if len(V) < 10:
         sys.exit('Only %d points measured, nothing saved.' % len(V))
 

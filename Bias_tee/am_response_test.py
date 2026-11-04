@@ -66,7 +66,8 @@ Detectors (ESA_DETECTOR / SCOPE_DETECTOR, settings in DETECTORS)
     pd_max_hiz_V, the TIA value and the pd_cal pop-up of the first CHANNELS entry of rin_measurement.py (that file is
     not changed). The scope detector sets the scope calibration pop-up and the power warning.
     Output resistance R of the ESA-chain detector: the DC port sees Hi-Z (Keithley), the AC port 50 ohm (ESA), so the
-    open-circuit tone / noise = ESA voltage x (50 + R) / 50: PDA05CF2 R = 50 ohm (x 2), HP11982A R ~ 1 ohm (x 1.02).
+    open-circuit tone / noise = ESA voltage x (50 + R) / 50: PDA05CF2 R = 50 ohm (x 2), HP11982A effective R = 276 ohm
+    (x 6.52, from its Hi-Z (bias tee) and 50 ohm DC characterizations: R = 50 x (V/mW Hi-Z / V/mW 50 ohm - 1)).
     The scope result is a ratio at ONE load and does not depend on R, so ESA - scope tests it. Direct check of R
     (constant light): Keithley at the detector V_HiZ, then with a 50 ohm terminator on a BNC T: V_50;
     R = 50 x (V_HiZ / V_50 - 1). Never load the bias tee DC port with 50 ohm (inductor rating 9 mA).
@@ -158,34 +159,10 @@ FULL_SPAN_TONE_HALF_WIDTH_RBW = 5  # tone integrated over +-this many RBW of the
                                   # (noise next to it: HF_NOISE_HZ, the same frequencies as for the HighFinesse)
 
 # --- detectors: which one is on the ESA chain (PD -> bias tee -> EF500 -> ESA, DC port -> Keithley) and which on
-# the scope. Swap them by swapping the two names; everything else comes from DETECTORS. ---
+# the scope. Swap them by swapping the two names; everything else comes from DETECTORS in rin_measurement.py. ---
 ESA_DETECTOR = 'HP11982A'
 SCOPE_DETECTOR = 'PDA05CF2'
-_PD_DIR = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Photodetector'
-DETECTORS = {
-    'PDA05CF2': dict(
-        pd_model='PDA05CF2_SM1FCA2',             # as in its characterization file name (fibre adapter included)
-        output_ohm=50.0,                         # Thevenin output resistance (data sheet 50 ohm: 10 kV/A Hi-Z, 5 kV/A 50 ohm)
-        max_hiz_V=10.0,                          # saturation into Hi-Z (data sheet)
-        tia_hiz_V_A=10e3,                        # transimpedance into Hi-Z (shot-noise line only)
-        cal_HiZ=_PD_DIR + r'\2026-10-16_16-37-30_PDA05CF2_SM1FCA2_1550nm_HiZ.h5',   # DET1 + SM1FCA2: 6.964 V/mW,
-                                                 # linear to 8.51 V. (DET2 + SM1FCA2: 2026-10-20_12-31-24, 2.34 V/mW)
-        cal_50ohm='',                            # none: on a 50 ohm scope input the Hi-Z one is scaled by 50 / (50 + R)
-        max_power_mW=1.2),                       # DET1 Hi-Z linear to 8.51 V = 1.22 mW; into 50 ohm max 5 V out
-    'HP11982A': dict(
-        pd_model='HP11982A_HiZ',                 # = dut name in its characterization files
-        output_ohm=1.0,                          # NOT 50 ohm: Hi-Z and 50 ohm characterizations give nearly the same V/mW
-                                                 # (same split): 0.9577 / 0.9294 V/mW (13:29 / 13:24) -> R = 1.5 ohm;
-                                                 # 1.0005 / 0.9938 V/mW (12:56 / 13:11) -> R = 0.3 ohm. A low-impedance
-                                                 # output: the ESA sees ~the full Voc (factor (51/50)^2, not 4).
-                                                 # +-0.6 ohm = +-0.1 dB on the ESA chain; measure directly for better
-        max_hiz_V=4.4,                           # clips at ~4.4-4.5 V into Hi-Z AND 50 ohm (voltage-limited output)
-        tia_hiz_V_A=None,                        # no TIA value -> no shot-noise line (RIN and tones are not affected)
-        cal_HiZ=_PD_DIR + r'\2026-10-20_13-29-02_HP11982A_HiZ_1550nm_HiZ.h5',       # 0.9577 V/mW, 1 % compression
-                                                 # at 4.6 mW (same split 0.9598 as the 50 ohm run 13:24)
-        cal_50ohm=_PD_DIR + r'\2026-10-20_13-24-42_HP11982A_50ohm_T_splitter+50ohm_termination_1550nm_50ohm.h5',
-        max_power_mW=4.0),                       # 1 % compression at 4.6-4.7 mW (both loads)
-}
+DETECTORS = base_settings.DETECTORS   # one table for all scripts: rin_measurement.py
 
 # --- scope: an independent detector (see the docstring) ---
 SCOPE_ENABLE = True
@@ -477,8 +454,8 @@ def load_scope_cal(cfg):
     if cal is None:
         print('Scope detector: no characterization chosen - no optical power / no %g mW check' % max_mw)
         return None
-    model = str(det.get('pd_model') or cfg.SCOPE_DETECTOR).upper()
-    if not (cal['pd_dut'].upper().startswith(model) or model.startswith(cal['pd_dut'].upper())):
+    model = str(cfg.SCOPE_DETECTOR).upper()                 # the DETECTORS key, e.g. HP11982A (file dut names vary)
+    if not cal['pd_dut'].upper().startswith(model):
         print('WARNING: the scope detector characterization is for %s, SCOPE_DETECTOR is %s (%s)'
               % (cal['pd_dut'], cfg.SCOPE_DETECTOR, det.get('pd_model')))
     cal['max_power_W'] = max_mw * 1e-3

@@ -89,6 +89,37 @@ machine code and runs the whole flow against a simulated GUI
 Still open: run `run_probe.bat` in **FN** mode, save the GUI's raw export right after, then compare, and
 match slots 0/2/3 against the export header's *Intrinsic* value.
 
+## HighFinesse's beta API (`lwa_api` 0.2.1) — what it is, and `lwa_api_check.py`
+
+HighFinesse sent a beta Python API (wheel + *External Access Guide*, 2026-10-26) and a new GUI installer
+(*Linewidth Analyzer Control* 1.0.14, `lwa.exe`). Found by reading the guide, the wheel and the installer (not yet on the
+instrument):
+
+* **The API drives the hardware itself** (PicoScope 5000A digitizer + analyzer on its FTDI serial port) and does its
+  own analysis in compiled Rust. It does not talk to any GUI, and the guide says an instrument "already opened
+  somewhere else" cannot be opened: **the GUI must be closed while it runs**, so a capture cannot be compared with
+  the GUI's export of the same capture (as we did for `lwa_utils`). Our analyzer, SN1006, is in its serial list.
+* **Frequency noise only.** `Dataset.fnd` (Hz/√Hz), timeseries, lineshape, effective / intrinsic linewidth, Gaussian /
+  Lorentzian FWHM. **No intensity noise / RIN** and no setting for the analyzer's output mode, so it **cannot replace
+  `lwa_utils` for `rin_measurement.py` / `am_response_test.py`**.
+* Settings: wavelength, resolution 10 Hz – 1 kHz (= 100 ms – 1 ms observation; 50 Hz = the old GUI's grid), averaging
+  mode (0 incremental, 1 single shot, 2–10 rolling — *how* it averages is not documented), cutoff. Digitizer range,
+  power mode etc. are not settable.
+* Same definitions as ours: FN = √(single-sided periodogram); effective linewidth = β-line area. HighFinesse's example
+  script adds S(f₀)·f₀ (the area below the first line), which the old GUI does not: the check shows which one the API uses.
+* **The new GUI `lwa.exe` (1.0.14) has none of the old GUI's shared memory / window messages**, so `lwa_utils` (and the
+  RIN / AM scripts) only work with the **old** `LWA_Control.exe`. Keep it installed; the new installer also installs
+  PicoScope and FTDI drivers. The new GUI does have intensity-noise mode and exports NPZ / CSV / HDF5.
+* The wheel is proprietary ("Private :: Do Not Upload"): keep it out of git (`*.whl` is in `.gitignore`).
+
+**Check on the instrument:** `lwa_api_check.py` (settings at the top, steps in its docstring) — `DEMO = True` first
+(simulated instrument, nothing to close), then a 20-capture `lwa_utils probe` with the old GUI in FN mode, then the old
+GUI closed and `DEMO = False`. It reports: speed per dataset, fnd = √periodogram(timeseries), which
+effective-linewidth formula it uses, intrinsic linewidth, independence of consecutive datasets, **what kind of
+averaging mode 10 does** (0 dB = power, −0.93 dB = amplitude, −2.17 dB = dB average), and the **level against the old
+GUI** (median ratio of the power averages per decade; |median| < 0.2 dB = PASS). Tested only against a simulated
+`lwa_api`.
+
 ## Caveats
 
 * This is an undocumented interface that is tied to this GUI version. `check` detects a different

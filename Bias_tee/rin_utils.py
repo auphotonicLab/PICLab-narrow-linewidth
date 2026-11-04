@@ -9,7 +9,8 @@ converts the readings to optical power / RIN and saves them lives here.
 Contents
 --------
 EsaFSW / EsaSSA       one averaged noise sweep (RMS detector, power average) of an ESA
-DcMonitor             Keithley 2450 as 0 A / high-Z voltmeter - only reset when it is NOT already in that state
+DcMonitor             Keithley 2450 (LAN) or 2401 (RS-232) as 0 A / high-Z voltmeter - only reset when it is NOT
+                      already in that state
 RinSetup              the channels (PD + bias tee + ESA + Keithley), the safety prompts and one measurement
 compute_rin           ESA trace + Keithley voltage -> optical power, optical noise PSD, RIN
 run_measurement       one laser measurement, saved as h5 / csv / pdf / svg / log
@@ -48,10 +49,11 @@ config_from_globals = bt.config_from_globals
 Q_E = 1.602176634e-19             # elementary charge (C)
 _trapz = getattr(np, 'trapezoid', None) or np.trapz
 
-CHANNEL_DEFAULTS = dict(name='PD1', esa='fsw', esa_ip='', keithley_ip='', pd_model='', wavelength_nm=None,
+CHANNEL_DEFAULTS = dict(name='PD1', esa='fsw', esa_ip='', keithley='2450', keithley_ip='', keithley_port='',
+                        keithley_baud=9600, pd_model='', wavelength_nm=None,
                         responsivity_A_W=None, transimpedance_V_A=None, pd_output_ohm=50.0, pd_max_hiz_V=10.0,
                         dark_offset_V=0.0, ac_path_loss_db=0.0, noise_bw_factor=1.065, pd_cal='ask', bias_tee_cal='ask',
-                        pd_cal_preselect='', bias_tee_cal_preselect='')
+                        pd_cal_preselect='', bias_tee_cal_preselect='', response_cal='')
 
 
 class NotConfirmed(Exception):
@@ -81,14 +83,16 @@ def validate_config(cfg):
         full = dict(CHANNEL_DEFAULTS, **spec)
         if full['esa'] not in ESA_CLASSES:
             raise ValueError("Channel %s: esa must be one of %s, got %r" % (full['name'], list(ESA_CLASSES), full['esa']))
-        if not full['esa_ip'] or not full['keithley_ip']:
+        if full['keithley'] not in DC_METERS:
+            raise ValueError("Channel %s: keithley must be one of %s, got %r" % (full['name'], list(DC_METERS), full['keithley']))
+        if not full['esa_ip'] or (full['keithley'] == '2450' and not full['keithley_ip']):
             raise ValueError('Channel %s: set esa_ip and keithley_ip' % full['name'])
         if bt.safe_name(full['name']) != full['name']:
             raise ValueError('Channel name %r must only contain letters, digits and . _ + -' % full['name'])
         chans.append(full)
     cfg.CHANNELS = chans                                   # with all defaults filled in (this is what gets saved)
-    for key in ('name', 'esa_ip', 'keithley_ip'):
-        vals = [c[key] for c in chans]
+    for key in ('name', 'esa_ip', 'keithley_ip', 'keithley_port'):
+        vals = [c[key] for c in chans if c[key] or key == 'name']
         if len(set(vals)) != len(vals):
             raise ValueError('Every channel needs its own %s, got %s' % (key, vals))
 
@@ -155,9 +159,9 @@ def validate_config(cfg):
 def confirm(msg, word='yes'):
     """Safety question that needs the typed word (ENTER alone is not enough). Anything else raises NotConfirmed."""
     bt.PROMPT_LOG.append((datetime.now().isoformat(), msg))
-    print('\n' + '=' * 78)
-    print(msg)
-    ans = input("Type '%s' + ENTER to confirm (anything else aborts): " % word).strip().lower()
+    bt.banner('SAFETY CHECK', msg)
+    ans = bt.prompt(">>> Type '%s' + ENTER to confirm (anything else aborts): " % word, beeps=3).strip().lower()
+    print()
     bt.PROMPT_LOG.append((datetime.now().isoformat(), 'answer: %r' % ans))
     if ans != word:
         raise NotConfirmed('Not confirmed (answer %r) - nothing was switched, aborting.' % ans)
@@ -166,15 +170,14 @@ def confirm(msg, word='yes'):
 def ask_next(cfg, label, n):
     """After a series: None = quit and close the session, 'k' = quit and keep it, 'b' = new background,
     else (label, number of measurements) of the next series."""
-    print('\n' + '=' * 78)
-    print("Next (electrical wiring UNCHANGED - if you touch the RF / DC cabling, quit with q):\n"
-          "    ENTER      %d more with label '%s'\n"
-          "    <number>   that many more              <text>   new label\n"
-          "    b          re-measure the background\n"
-          "    k          quit, KEEP the session open: the next start (within %g h) does not ask again\n"
-          "    q          quit and CLOSE the session: the next start asks everything again"
-          % (n, label, cfg.SESSION_TIMEOUT_H))
-    ans = input('  > ').strip()
+    bt.banner('NEXT', "what now? (cabling unchanged - if you touch it, quit with q)\n"
+              "ENTER      %d more with label '%s'\n"
+              "<number>   that many more        <text>   new label\n"
+              "b          measure the background again\n"
+              "k          quit, KEEP the session (next start within %g h asks nothing)\n"
+              "q          quit and CLOSE the session" % (n, label, cfg.SESSION_TIMEOUT_H))
+    ans = bt.prompt('>>> ').strip()
+    print()
     if ans.lower() in ('q', 'quit', 'exit'):
         return None
     if ans.lower() in ('k', 'b'):
@@ -355,26 +358,178 @@ class EsaSSA(_Esa):
 
 ESA_CLASSES = {'fsw': EsaFSW, 'ssa': EsaSSA}
 
+# SCPI that differs between the two Keithleys used as DC monitor (everything else is the same)
+DC_METERS = {
+    '2450': dict(vlim_query=':SOUR:CURR:VLIM?', smod_query=':OUTP:CURR:SMOD?', rsen_query=':SENS:VOLT:RSEN?',
+                 measure_setup=(':SENS:VOLT:RANG:AUTO ON', ':SENS:VOLT:REL:STAT OFF', ':SENS:VOLT:AVER:STAT OFF',
+                                ':SENS:VOLT:NPLC %(nplc)g'),
+                 queries=['*IDN?', ':ROUT:TERM?', ':OUTP?', ':SOUR:FUNC?', ':SOUR:CURR?', ':SOUR:CURR:VLIM?',
+                          ':OUTP:CURR:SMOD?', ':SENS:FUNC?', ':SENS:VOLT:NPLC?', ':SENS:VOLT:RANG:AUTO?',
+                          ':SENS:VOLT:RANG?', ':SENS:VOLT:RSEN?'],
+                 session_queries=[':ROUT:TERM?', ':OUTP?', ':SOUR:FUNC?', ':SOUR:CURR?', ':SOUR:CURR:VLIM?',
+                                  ':OUTP:CURR:SMOD?', ':SENS:FUNC?', ':SENS:VOLT:NPLC?', ':SENS:VOLT:RANG:AUTO?',
+                                  ':SENS:VOLT:RSEN?']),
+    '2401': dict(vlim_query=':SENS:VOLT:PROT?', smod_query=':OUTP:SMOD?', rsen_query=':SYST:RSEN?',
+                 measure_setup=(':SENS:VOLT:RANG:AUTO ON', ':SENS:AVER:STAT OFF', ':SENS:VOLT:NPLC %(nplc)g',
+                                ':FORM:ELEM VOLT'),
+                 queries=['*IDN?', ':ROUT:TERM?', ':OUTP?', ':SOUR:FUNC?', ':SOUR:CURR?', ':SENS:VOLT:PROT?',
+                          ':OUTP:SMOD?', ':SOUR:CLE:AUTO?', ':SENS:FUNC?', ':SENS:VOLT:NPLC?', ':SENS:VOLT:RANG:AUTO?',
+                          ':SENS:VOLT:RANG?', ':SYST:RSEN?'],
+                 session_queries=[':ROUT:TERM?', ':OUTP?', ':SOUR:FUNC?', ':SOUR:CURR?', ':SENS:VOLT:PROT?',
+                                  ':OUTP:SMOD?', ':SOUR:CLE:AUTO?', ':SENS:FUNC?', ':SENS:VOLT:NPLC?',
+                                  ':SENS:VOLT:RANG:AUTO?', ':SYST:RSEN?']),
+}
+
 
 # =============================================================================
 # Keithley 2450 as DC monitor - without a reset whenever possible
 # =============================================================================
 
+def serial_resource(port):
+    """'COM3' / 3 / 'ASRL3::INSTR' -> 'ASRL3::INSTR'; '' = ask (lists the serial ports VISA sees)."""
+    p = str(port).strip().upper()
+    if not p:
+        ports = sorted(bt.pyvisa.ResourceManager().list_resources('ASRL?*::INSTR'))
+        if not ports:
+            raise RuntimeError('No serial (ASRL / COM) ports found by VISA - is the RS-232-to-USB adapter plugged in?')
+        ans = bt.prompt('Serial port of the Keithley 2401 (%s): ' % ', '.join('%d = %s' % (i + 1, q) for i, q in enumerate(ports)))
+        if not (ans.strip().isdigit() and 0 < int(ans) <= len(ports)):
+            raise SystemExit('No serial port chosen, aborted.')
+        return ports[int(ans) - 1]
+    if p.startswith('ASRL'):
+        return p
+    return 'ASRL%s::INSTR' % p.replace('COM', '')
+
+
+class Keithley2401:
+    """Keithley 2400-series SourceMeter (the 2401, 20 V / 1 A) over RS-232, with the methods DcMonitor uses of the
+    2450 driver. Baud rate and terminator are found from the *IDN? reply (BAUD first, then the 2400's other rates);
+    set them on the 2401 under MENU -> COMMUNICATION -> RS-232 (8 data bits, no parity, no flow control)."""
+    BAUDS = (9600, 19200, 38400, 57600, 4800, 2400)
+
+    def __init__(self, port, baud=9600):
+        self.resource = serial_resource(port)
+        self.instr = bt.pyvisa.ResourceManager().open_resource(self.resource)
+        i = self.instr
+        try:
+            from pyvisa import constants as vc
+            i.data_bits, i.parity, i.stop_bits, i.flow_control = 8, vc.Parity.none, vc.StopBits.one, vc.ControlFlow.none
+        except Exception:
+            pass
+        i.timeout = 5000
+        reply = b''
+        bauds = [int(baud)] + [x for x in self.BAUDS if x != int(baud)]
+        for b in bauds:
+            i.baud_rate = b
+            i.write_raw(b'\r\n\r')                        # ends whatever a wrong baud rate left in its input
+            self._drain()
+            i.write_raw(b'*IDN?\r\n\r')                   # ends the command for CR, LF, CR+LF and LF+CR alike
+            reply = self._read_all(1.5)
+            if b'KEITHLEY' in reply.upper():
+                self.baud = b
+                break
+        else:
+            raise RuntimeError('Keithley 2401 does not answer on %s (tried %s baud). RS-232 selected on the 2401 '
+                               '(MENU -> COMMUNICATION), cable / adapter, COM port?' % (self.resource, ', '.join(map(str, bauds))))
+        end = reply.rstrip(b' ')[-2:]
+        term = '\r\n' if end == b'\r\n' else '\n\r' if end == b'\n\r' else ('\r' if end.endswith(b'\r') else '\n')
+        i.write_termination, i.read_termination = term, term[-1]
+        self.idn = reply.decode(errors='replace').strip()
+        self._drain()
+        self.instr.write('*CLS')
+        if self.baud != int(baud):
+            print('Keithley 2401 answers at %d baud (setting: %d baud).' % (self.baud, int(baud)))
+
+    def _drain(self):
+        time.sleep(0.1)
+        try:
+            n = self.instr.bytes_in_buffer
+            if n:
+                self.instr.read_bytes(n)
+        except Exception:
+            pass
+
+    def _read_all(self, wait_s):
+        """Everything that arrives within wait_s (no terminator needed)."""
+        out, t_end = b'', time.time() + wait_s
+        while time.time() < t_end:
+            time.sleep(0.1)
+            try:
+                n = self.instr.bytes_in_buffer
+                if n:
+                    out += self.instr.read_bytes(n)
+                    if out.endswith((b'\r', b'\n')) and b'KEITHLEY' in out.upper():
+                        time.sleep(0.05)
+                        n = self.instr.bytes_in_buffer
+                        return out + (self.instr.read_bytes(n) if n else b'')
+            except Exception:
+                pass
+        return out
+
+    def SetHighZVoltmeter(self, vlim=20, nplc=1.0):
+        """*RST, then at once the high-Z output-off state (the 2400's default NORMAL is a 0 V source = a near short on
+        the bias tee DC port), 0 A source, voltage measurement. Output left OFF; SwitchOn() afterwards."""
+        w = self.instr.write
+        w('*RST')
+        w('*CLS')
+        w(':OUTP:SMOD HIMP')                               # output relay opens when the output is off
+        w(':SOUR:CLE:AUTO OFF')                            # no automatic output-off after each reading
+        w(':SOUR:FUNC CURR')
+        w(':SOUR:CURR:MODE FIX')
+        w(':SOUR:CURR:RANG MIN')
+        w(':SOUR:CURR:LEV 0')
+        w(':SENS:FUNC:CONC OFF')
+        w(':SENS:FUNC "VOLT"')
+        w(':SENS:VOLT:PROT %g' % vlim)                     # voltage compliance (2401: max 21 V)
+        w(':SENS:VOLT:RANG:AUTO ON')
+        w(':SENS:VOLT:NPLC %g' % nplc)
+        w(':SYST:RSEN OFF')                                # 2-wire
+        w(':FORM:ELEM VOLT')
+        self.AssertHighZ()
+
+    def AssertHighZ(self):
+        """Raises if the 2401 is not sourcing 0 A with the HIGH-Z output-off state."""
+        func = self.instr.query(':SOUR:FUNC?').strip().upper()
+        amps = float(self.instr.query(':SOUR:CURR?'))
+        offstate = self.instr.query(':OUTP:SMOD?').strip().upper()
+        if not func.startswith('CURR') or amps != 0.0 or not offstate.startswith('HIMP'):
+            raise RuntimeError('Keithley 2401 is NOT in 0 A high-impedance mode (SOUR:FUNC=%s, SOUR:CURR=%g, off-state=%s)'
+                               % (func, amps, offstate))
+
+    def SwitchOn(self):
+        self.instr.write(':OUTP ON')
+
+    def SwitchOff(self):
+        """Output off; with the HIGH-Z output-off state (AssertHighZ) the output relay opens."""
+        self.instr.write(':OUTP OFF')
+
+    def GetMeas(self):
+        return float(self.instr.query(':READ?').split(',')[0])
+
+    def CloseConnection(self):
+        self.instr.close()
+
+
 class DcMonitor:
-    """Keithley 2450 on the bias tee DC port: 0 A source = > 10 Gohm voltmeter.
+    """Keithley 2450 (LAN) or 2401 (RS-232, keithley='2401') on the bias tee DC port: 0 A source = > 10 Gohm voltmeter.
+    The 2401 is handled exactly like the 2450 below; only its SCPI commands differ (DC_METERS).
 
     The only dangerous moment is the *RST (the default output-off state is a 0 V source = near short on the 9 mA
     inductor).  So the state is READ at every start and the reset (with its unplug question) is skipped when the 2450
     already is a 0 A / high-Z voltmeter: the banana cables then stay plugged in.  The script never switches the output
     off and never resets at exit, so every start after the first one finds the 2450 ready - also in a new session."""
-    queries = ['*IDN?', ':ROUT:TERM?', ':OUTP?', ':SOUR:FUNC?', ':SOUR:CURR?', ':SOUR:CURR:VLIM?', ':OUTP:CURR:SMOD?',
-               ':SENS:FUNC?', ':SENS:VOLT:NPLC?', ':SENS:VOLT:RANG:AUTO?', ':SENS:VOLT:RANG?', ':SENS:VOLT:RSEN?']
-    session_queries = [':ROUT:TERM?', ':OUTP?', ':SOUR:FUNC?', ':SOUR:CURR?', ':SOUR:CURR:VLIM?', ':OUTP:CURR:SMOD?',
-                       ':SENS:FUNC?', ':SENS:VOLT:NPLC?', ':SENS:VOLT:RANG:AUTO?', ':SENS:VOLT:RSEN?']
 
     def __init__(self, cfg, spec):
         self.cfg, self.name, self.spec = cfg, spec['name'], spec
-        self.k = pic.DC_KEITHLEY_2450(channel=21, GPIB_interface=-1, IP_address=spec['keithley_ip'])   # *IDN? / :OUTP? only
+        self.model = spec.get('keithley', '2450')
+        m = DC_METERS[self.model]
+        self.queries, self.session_queries = m['queries'], m['session_queries']
+        if self.model == '2401':
+            self.k = Keithley2401(spec.get('keithley_port', ''), spec.get('keithley_baud', 9600))   # *IDN? only
+            print('Keithley 2401 [%s] on %s, %d baud' % (self.name, self.k.resource, self.k.baud))
+        else:
+            with bt.quiet():                               # Lab_control prints 'is alive' + IDN
+                self.k = pic.DC_KEITHLEY_2450(channel=21, GPIB_interface=-1, IP_address=spec['keithley_ip'])   # *IDN? / :OUTP? only
         self.instr = self.k.instr
         self.idn = self.instr.query('*IDN?').strip()
         self.state_at_start = _snapshot(self.instr, self.session_queries)     # as found, for the session check
@@ -395,13 +550,16 @@ class DcMonitor:
                     self.instr.clear()
                 except Exception:
                     pass
+        m = DC_METERS[self.model]
         check(':SOUR:FUNC?', lambda r: r.startswith('CURR'), 'source function is not CURRENT')
         check(':SOUR:CURR?', lambda r: float(r) == 0.0, 'source current is not 0 A')
-        check(':SOUR:CURR:VLIM?', lambda r: float(r) >= self.cfg.KEITHLEY_VLIM_V - 1e-3,
+        check(m['vlim_query'], lambda r: float(r) >= self.cfg.KEITHLEY_VLIM_V - 1e-3,
               'voltage limit is below %g V' % self.cfg.KEITHLEY_VLIM_V)
-        check(':OUTP:CURR:SMOD?', lambda r: r.startswith('HIMP'), 'output-off state is not HIGH-Z')
+        check(m['smod_query'], lambda r: r.startswith('HIMP'), 'output-off state is not HIGH-Z')
         check(':SENS:FUNC?', lambda r: 'VOLT' in r, 'measure function is not VOLTAGE')
-        check(':SENS:VOLT:RSEN?', lambda r: r in ('0', 'OFF'), '4-wire sense is on')
+        check(m['rsen_query'], lambda r: r in ('0', 'OFF'), '4-wire sense is on')
+        if self.model == '2401':
+            check(':SOUR:CLE:AUTO?', lambda r: r in ('0', 'OFF'), 'automatic output-off is on')
         return bad
 
     def prepare(self, force_reset=False, why_forced=''):
@@ -411,7 +569,7 @@ class DcMonitor:
         cfg = self.cfg
         bad = self.highz_problems()
         if not bad and not force_reset:
-            print('Keithley [%s]: already a 0 A / high-Z voltmeter -> NOT reset, the cables stay connected.' % self.name)
+            bt.detail('Keithley [%s]: already a 0 A / high-Z voltmeter -> not reset, cables stay connected.' % self.name)
         else:
             if bad:
                 why = 'is NOT in high-Z voltmeter mode:\n' + '\n'.join('      - ' + b for b in bad)
@@ -421,31 +579,33 @@ class DcMonitor:
                 print('Keithley [%s] %s\n  -> reset now. The %g ohm series resistor (DC_PORT_SERIES_R_OHM) keeps this '
                       'harmless, the cables stay connected.' % (self.name, why, cfg.DC_PORT_SERIES_R_OHM))
             else:
-                bt.ask('Keithley [%s] %s\n'
-                       '  During the reset (*RST) its output-off state is briefly NORMAL (= near short), so UNPLUG the\n'
-                       '  banana cables from the bias tee DC port now.' % (self.name, why))
-            self.k.SetHighZVoltmeter(vlim=cfg.KEITHLEY_VLIM_V, nplc=cfg.KEITHLEY_NPLC)        # *RST + configure + AssertHighZ
+                bt.ask('UNPLUG the banana cables from the bias tee DC port now.\n'
+                       'Keithley [%s] %s\n'
+                       'Its reset (*RST) briefly makes it a near short, which would overload the bias tee inductor.'
+                       % (self.name, why))
+            with bt.quiet():
+                self.k.SetHighZVoltmeter(vlim=cfg.KEITHLEY_VLIM_V, nplc=cfg.KEITHLEY_NPLC)    # *RST + configure + AssertHighZ
             self.was_reset = True
             if cfg.KEITHLEY_STORE_POWER_ON:
                 self.instr.write('*SAV 0')
                 self.instr.write(':SYST:POS SAV0')
-                print('Keithley [%s]: high-Z voltmeter setup stored as power-on state (*SAV 0, :SYST:POS SAV0).' % self.name)
-        self.instr.write(':SENS:VOLT:RANG:AUTO ON')        # measurement-only settings: no effect on the impedance
-        self.instr.write(':SENS:VOLT:REL:STAT OFF')        # no reset = clear what would falsify the DC reading:
-        self.instr.write(':SENS:VOLT:AVER:STAT OFF')       # a relative offset or filter left on by somebody else
-        self.instr.write(':SENS:VOLT:NPLC %g' % cfg.KEITHLEY_NPLC)
+                bt.detail('Keithley [%s]: high-Z voltmeter setup stored as power-on state (*SAV 0, :SYST:POS SAV0).' % self.name)
+        for cmd in DC_METERS[self.model]['measure_setup']:  # measurement-only settings: no effect on the impedance;
+            self.instr.write(cmd % {'nplc': cfg.KEITHLEY_NPLC})   # no reset = clear a filter / offset left on by others
         self.k.AssertHighZ()
-        self.k.SwitchOn()                                  # 0 A source ON = voltmeter; stays on from now on
+        with bt.quiet():
+            self.k.SwitchOn()                              # 0 A source ON = voltmeter; stays on from now on
         err = _snapshot(self.instr, [':SYST:ERR?'])[':SYST:ERR?']
         if not err.lstrip('+-').startswith('0'):
-            print('  WARNING: Keithley [%s] reports: %s' % (self.name, err))
+            bt.warn('Keithley [%s] reports: %s' % (self.name, err))
         try:
-            print('Keithley [%s] terminals in use: %s' % (self.name, self.instr.query(':ROUT:TERM?').strip()))
+            terminals = self.instr.query(':ROUT:TERM?').strip()
         except Exception:
-            pass
+            terminals = '?'
+        bt.detail('Keithley [%s] terminals in use: %s' % (self.name, terminals))
         if self.was_reset and not _protected_by_series_r(cfg, self.spec):
-            bt.ask('Keithley [%s] is now a 0 A / high-Z voltmeter.\n'
-                   '  Reconnect:  bias tee DC output  ->  Keithley HI / LO (the terminals printed above).' % self.name)
+            bt.ask('RECONNECT the bias tee DC output to the Keithley HI / LO (%s terminals).\n'
+                   'Keithley [%s] is now a 0 A / high-Z voltmeter.' % (terminals, self.name))
 
     def read(self, n=None):
         """Mean and standard deviation of n readings (V). High-Z state is asserted first."""
@@ -489,6 +649,40 @@ def load_tee_loss_h5(path):
     return ref[0][ok], loss
 
 
+def ac_path_loss_by_level(path):
+    """Stage-2 h5 file -> (function (f_Hz, dc_V) -> loss in dB, DC levels at the tee port [V], description).
+
+    As ac_path_loss, but the loss at the DC level of the detector instead of the mean over the levels: it depends on the
+    DC level below ~1 kHz (X7R AC capacitor). Each level is interpolated in log(f) over its own measured frequencies
+    (held constant outside), then linearly between the levels (held constant outside). Needs 'expected_tee_dc_V'."""
+    ref, tees = None, []
+    with h5py.File(path, 'r') as hf:
+        for key in hf['sweeps']:
+            g = hf['sweeps'][key]
+            group = str(g.attrs.get('sweep_group', ''))
+            if group == 'ref_dc' and abs(float(g.attrs.get('offset_V', 0.0))) < 1e-12:
+                ref = (g['frequency_Hz'][()], g['p_dbm'][()])
+            elif group == 'tee_block':
+                tees.append((float(g.attrs.get('expected_tee_dc_V', np.nan)), g['p_dbm'][()]))
+    if ref is None or not tees:
+        raise ValueError("%s: need the sweep groups 'ref_dc' (0 V) and 'tee_block'" % path)
+    if not all(np.isfinite(v) for v, _ in tees):
+        raise ValueError('%s: the tee sweeps have no expected_tee_dc_V (file of an older version)' % os.path.basename(path))
+    curves = []
+    for v, p in sorted(tees, key=lambda t: t[0]):
+        ok = np.isfinite(ref[1]) & np.isfinite(p)
+        if ok.sum() >= 2:
+            o = np.argsort(ref[0][ok])
+            curves.append((v, np.log10(ref[0][ok][o]), (ref[1][ok] - p[ok])[o]))
+    levels = np.array([c[0] for c in curves])
+
+    def loss(f, v):
+        per_level = [np.interp(np.log10(f), lf, lt) for _, lf, lt in curves]
+        return np.array([np.interp(v, levels, [pl[i] for pl in per_level]) for i in range(np.size(f))]).reshape(np.shape(f))
+    return loss, levels, 'bias tee characterization %s at the detector DC level (%d levels, %g ... %g V)' % (
+        os.path.basename(path), len(levels), levels.min(), levels.max())
+
+
 def ac_path_loss(spec):
     """Channel setting ac_path_loss_db -> (function f_Hz -> loss in dB (positive = AC path attenuates), description).
 
@@ -496,7 +690,9 @@ def ac_path_loss(spec):
     Tables are interpolated in log(f) and held constant outside their range."""
     if spec is None or isinstance(spec, (int, float)):
         val = float(spec or 0.0)
-        return (lambda f: np.full(np.shape(f), val)), 'constant %g dB' % val
+        fn = lambda f: np.full(np.shape(f), val)
+        fn.f_range = (0.0, np.inf)
+        return fn, 'constant %g dB' % val
     if isinstance(spec, str):
         ft, lt = load_tee_loss_h5(spec)
         text = 'bias tee characterization %s (%.2f ... %.2f dB)' % (os.path.basename(spec), lt.min(), lt.max())
@@ -505,7 +701,9 @@ def ac_path_loss(spec):
         text = 'table, %d points (%.2f ... %.2f dB)' % (len(ft), lt.min(), lt.max())
     order = np.argsort(ft)
     lf, lt = np.log10(ft[order]), lt[order]
-    return (lambda f: np.interp(np.log10(f), lf, lt)), text
+    fn = lambda f: np.interp(np.log10(f), lf, lt)
+    fn.f_range = (float(ft.min()), float(ft.max()))      # the measured frequencies: outside them the loss is held constant
+    return fn, text
 
 
 # =============================================================================
@@ -541,9 +739,9 @@ def _ask_path(title, initialdir, pattern=None, preselect=''):
     except Exception as e:
         print('(pop-up not available: %s)' % e)
         if preselect:
-            ans = input('%s\n  path (empty = %s, - = none): ' % (title, preselect)).strip().strip('"')
+            ans = bt.prompt('%s\n  path (empty = %s, - = none): ' % (title, preselect)).strip().strip('"')
             return '' if ans == '-' else (ans or preselect)
-        return input('%s\n  path (empty = none): ' % title).strip().strip('"')
+        return bt.prompt('%s\n  path (empty = none): ' % title).strip().strip('"')
 
 
 def load_pd_cal(path, load='HiZ'):
@@ -606,12 +804,14 @@ def load_bias_tee_cal(path):
             'loss_fn': loss_fn, 'loss_text': loss_text, 'dc_ratio': dc_ratio, 'dc_text': dc_text}
 
 
-def resolve_calibrations(cfg, spec, kept=None):
+def resolve_calibrations(cfg, spec, kept=None, warn_range=True):
     """Channel settings pd_cal / bias_tee_cal -> one calibration dict for compute_rin.
 
         'ask'  pop-up (Cancel = none). In a continued session the choice made when it was opened (`kept`) is reused.
         path   used as it is (errors stop the script)
-        None   manual settings: responsivity_A_W x transimpedance_V_A, ac_path_loss_db, no DC correction"""
+        None   manual settings: responsivity_A_W x transimpedance_V_A, ac_path_loss_db, no DC correction
+    warn_range: warn when the response table does not reach the ESA_SEGMENTS / TONES_HZ range (RinSetup with
+    range_from_calibration reports the calibrated and uncalibrated bands itself)."""
     name = spec['name']
     kept = kept or {}
     cal = {}
@@ -659,7 +859,136 @@ def resolve_calibrations(cfg, spec, kept=None):
         tee = {'bias_tee_source': None, 'stage2_file': None, 'stage3_file': None, 'loss_fn': fn,
                'loss_text': 'ac_path_loss_db: ' + text, 'dc_ratio': None, 'dc_text': 'not corrected'}
     cal.update(tee)
+    cal['response_file'], cal['response_text'] = None, 'not corrected (no response_cal)'
+    cal['response_table'] = None
+    cal['tee_f_range'] = getattr(tee['loss_fn'], 'f_range', (0.0, np.inf))     # bias tee loss is held constant outside it
+    if spec.get('response_cal'):                       # absolute detector response (absolute_response_test.py)
+        fr, er = load_response_cal(spec['response_cal'], all_rows=True)     # the use = 0 rows too: weakly calibrated, flagged
+        tee_loss = cal['loss_fn']
+        lf = np.log10(fr)
+        cal['loss_fn'] = lambda f, _t=tee_loss: _t(f) - np.interp(np.log10(f), lf, er)   # reading too high by er
+        cal['response_file'] = os.path.normpath(spec['response_cal'])
+        cal['response_text'] = '%s (all rows applied: %+.2f ... %+.2f dB, %s - %s, held constant outside)' % (
+            os.path.basename(spec['response_cal']), er.min(), er.max(), _hz(fr.min()), _hz(fr.max()))
+        cal['response_table'] = load_response_table(spec['response_cal'])
+        cal.update(response_trust(cfg, cal['response_table'], cal['tee_f_range']))
+        f_meas = [s[0] for s in getattr(cfg, 'ESA_SEGMENTS', ())] + [s[1] for s in getattr(cfg, 'ESA_SEGMENTS', ())] \
+            + list(getattr(cfg, 'TONES_HZ', ()))
+        for edge, held, bad in (('above', fr.max(), [f for f in f_meas if f > fr.max() * 1.0001]),
+                                ('below', fr.min(), [f for f in f_meas if f < fr.min() * 0.9999])):
+            if bad and warn_range:                          # the table does not reach the measured range: the end value is held
+                cal['response_text'] += '\n                    NOT CALIBRATED %s %s (held at the value there)' % (edge, _hz(held))
+                print('WARNING [%s]: the detector response table ends at %s - the measurement reaches %s, so %s %s the response '
+                      'correction is only the held end value (not measured): treat the RIN there as uncorrected.'
+                      % (name, _hz(held), _hz(max(bad) if edge == 'above' else min(bad)), 'above' if edge == 'above' else 'below',
+                         _hz(held)))
     return cal
+
+
+def load_response_cal(path, all_rows=False):
+    """Detector response table of absolute_response_test.py (_response.csv): frequency_Hz, detector_error_dB
+    (positive = the ESA chain reads too high) -> (f, error_dB). Only the rows with use = 1 unless all_rows."""
+    with open(path, encoding='utf-8') as fh:
+        rows = [r for r in csv.DictReader(fh) if all_rows or r.get('use', '1') in ('1', 'True', 'true')]
+    f = np.array([float(r['frequency_Hz']) for r in rows])
+    e = np.array([float(r['detector_error_dB']) for r in rows])
+    ok = np.isfinite(f) & np.isfinite(e)
+    if ok.sum() < 1:
+        raise ValueError('%s: no usable rows' % path)
+    o = np.argsort(f[ok])
+    return f[ok][o], e[ok][o]
+
+
+def load_response_table(path):
+    """Every row of a detector response table (_response.csv) -> dict(f, err_db, unc_db, use), sorted by frequency.
+    use = True for the rows load_response_cal applies (3f measured, small uncertainty)."""
+    with open(path, encoding='utf-8') as fh:
+        rows = list(csv.DictReader(fh))
+    f = np.array([float(r['frequency_Hz']) for r in rows])
+    e = np.array([float(r['detector_error_dB']) for r in rows])
+    u = np.array([float(r.get('uncertainty_dB') or 'nan') for r in rows])          # tables of older versions have none
+    use = np.array([r.get('use', '1') in ('1', 'True', 'true') for r in rows])
+    o = np.argsort(f)
+    return {'f': f[o], 'err_db': e[o], 'unc_db': u[o], 'use': use[o]}
+
+
+CAL_FULL, CAL_WEAK, CAL_NONE = 1.0, 0.5, 0.0     # values of res['calibrated'] / the CSV column response_calibrated
+
+
+def response_trust(cfg, table, tee_range):
+    """How far the detector response correction can be trusted -> calibration entries (trust_*).
+
+    Every row of the table is applied. Per frequency (CAL_FULL / CAL_WEAK / CAL_NONE):
+        1    calibrated          inside the range of the use = 1 rows (3f measured, small uncertainty) and of the bias tee
+        0.5  weakly calibrated   inside the range of the other rows (use = 0, e.g. 3f above the highest tone): applied,
+                                 but the real error can be larger than the table's uncertainty
+        0    not calibrated      outside the table (or the bias tee characterization): the end value is held
+    Uncertainty [dB] = the table's uncertainty column, interpolated in log f and held outside. Nothing is added: no scatter
+    of the trace, no bias tee error, no day-to-day repeatability."""
+    ok = np.isfinite(table['f']) & np.isfinite(table['err_db'])
+    t_lo, t_hi = float(tee_range[0]), float(tee_range[1])
+    f_all, f_use = table['f'][ok], table['f'][ok & table['use']]
+    bottom, top = max(float(f_all.min()), t_lo), min(float(f_all.max()), t_hi)
+    lo, hi = (max(float(f_use.min()), t_lo), min(float(f_use.max()), t_hi)) if len(f_use) else (np.inf, 0.0)
+    ku = ok & np.isfinite(table['unc_db'])
+    fu, uu = np.log10(table['f'][ku]), table['unc_db'][ku]
+
+    def unc(f):
+        f = np.asarray(f, float)
+        return np.interp(np.log10(f), fu, uu) if len(fu) else np.full(np.shape(f), np.nan)
+
+    def calibrated(f):
+        f = np.asarray(f, float)
+        inside = lambda a, b: (f >= a * 0.9999) & (f <= b * 1.0001)
+        return np.where(inside(lo, hi), CAL_FULL, np.where(inside(bottom, top), CAL_WEAK, CAL_NONE))
+    return {'trust_unc_fn': unc, 'trust_calibrated_fn': calibrated, 'trust_f_lo': lo, 'trust_f_hi': hi,
+            'trust_f_bottom': bottom, 'trust_f_top': top}
+
+
+def trust_bands(cal, f_start, f_stop):
+    """The measurement range split into bands of equal calibration -> [(level, f0, f1, unc0, unc1)], level = CAL_*."""
+    inner = [x for x in (cal['trust_f_bottom'], cal['trust_f_lo'], cal['trust_f_hi'], cal['trust_f_top'])
+             if np.isfinite(x) and f_start < x < f_stop]
+    edges = [f_start] + sorted(set(inner)) + [f_stop]
+    unc = cal['trust_unc_fn']
+    return [(float(cal['trust_calibrated_fn'](np.sqrt(a * b))), a, b, float(unc(a * 1.0001)), float(unc(b / 1.0001)))
+            for a, b in zip(edges[:-1], edges[1:])]
+
+
+def trust_text(name, cal, f_start, f_stop):
+    """Console text: which bands of the measurement range are calibrated, weakly calibrated or not calibrated."""
+    lines = ['Detector response [%s]: measurement range %s - %s' % (name, _hz(f_start), _hz(f_stop))]
+    for level, a, b, u0, u1 in trust_bands(cal, f_start, f_stop):
+        u = ('%.2f - %.2f dB' % (min(u0, u1), max(u0, u1))) if np.isfinite(u0 + u1) else 'not in the table'
+        if level == CAL_FULL:
+            lines.append('   %9s - %-9s calibrated (table uncertainty %s)' % (_hz(a), _hz(b), u))
+        elif level == CAL_WEAK:
+            lines.append('   %9s - %-9s WEAKLY calibrated: table rows applied, but not verified (3f not measured or large '
+                         'uncertainty) - the real error can be larger than the table uncertainty %s' % (_hz(a), _hz(b), u))
+        else:
+            held = cal['trust_f_top'] if a >= cal['trust_f_top'] * 0.9999 else cal['trust_f_bottom']
+            lines.append('   %9s - %-9s NOT calibrated: outside the response table, held at its value at %s'
+                         % (_hz(a), _hz(b), _hz(held)))
+    return '\n'.join(lines)
+
+
+def segments_for_range(segs, f_start, f_stop, extra_rbw_hz):
+    """ESA segments [(start, stop, rbw, vbw, points)] cut / extended to f_start ... f_stop, keeping the point spacing of the
+    segments that stay; above the last segment one more segment with RBW extra_rbw_hz (VBW 10 x, one point per RBW)."""
+    segs = [tuple(s) for s in segs]
+    segs = [s for s in segs if s[1] > f_start and s[0] < f_stop]
+
+    def resized(s, a, b):
+        step = (s[1] - s[0]) / (s[4] - 1)
+        return (a, b, s[2], s[3], int(min(100001, max(101, round((b - a) / step) + 1))))
+    if not segs:
+        raise ValueError('ESA_SEGMENTS do not cover %s - %s: nothing to cut from' % (_hz(f_start), _hz(f_stop)))
+    segs[0] = resized(segs[0], f_start, segs[0][1])
+    segs[-1] = resized(segs[-1], segs[-1][0], min(segs[-1][1], f_stop))
+    if f_stop > segs[-1][1] * 1.0001:
+        a = segs[-1][1]
+        segs.append((a, f_stop, extra_rbw_hz, 10 * extra_rbw_hz, int(min(100001, round((f_stop - a) / extra_rbw_hz) + 1))))
+    return segs
 
 
 # =============================================================================
@@ -671,14 +1000,14 @@ class Channel:
         self.spec, self.name = spec, spec['name']
         self.cal = None                                    # calibrations, filled by RinSetup._resolve_calibrations
         self.esa = ESA_CLASSES[spec['esa']](spec['esa_ip'], cfg.ESA_TIMEOUT_MS)
-        print('ESA [%s]: %s' % (self.name, self.esa.idn))
+        bt.detail('ESA [%s]: %s' % (self.name, self.esa.idn))
         self.esa_state_at_start = _snapshot(self.esa.instr, self.esa.session_queries)   # as found, for the session check
         self.coupling_at_start = None
         if self.esa.has_coupling:                          # safe state until the DC block is confirmed
             self.coupling_at_start = self.esa.get_coupling()
             self.esa.set_coupling('AC')
-            print('ESA [%s]: input found %s-coupled; kept AC-coupled until the DC block is confirmed.'
-                  % (self.name, self.coupling_at_start))
+            bt.detail('ESA [%s]: input found %s-coupled; kept AC-coupled until the DC block is confirmed.'
+                      % (self.name, self.coupling_at_start))
         self.dc = DcMonitor(cfg, spec)
 
     def segments(self, cfg):
@@ -711,7 +1040,7 @@ def take_session(cfg):
     killed console always ends the session, and the questions are back at the next start."""
     path = _session_path(cfg)
     if not os.path.isfile(path):
-        print('NEW SESSION (no session was kept open).')
+        print('New session.')
         return None
     s, why = None, ''
     try:
@@ -743,8 +1072,12 @@ class RinSetup:
     A NEW session always asks the DC-block question and measures the background.
     The Keithley does not depend on the session: it is reset only when it is not in high-Z mode (DcMonitor)."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, range_from_calibration=False):
+        """range_from_calibration: cfg.ESA_SEGMENTS are cut / extended to cfg.RANGE_START_HZ ... a stop from
+        cfg.RANGE_STOP_CHOICES_HZ chosen by the detector's response table, and the calibrated / uncalibrated bands are
+        reported (rin_measurement.py). Without it ESA_SEGMENTS stay as they are."""
         self.cfg = cfg
+        self.range_from_calibration = bool(range_from_calibration)
         self.tee = bt.Tee()                                # console log -> _log.txt and h5
         self.channels = []
         self.dc_block_confirmed = False
@@ -770,20 +1103,64 @@ class RinSetup:
         except BaseException:
             self.close()
             raise
+        if self.range_from_calibration:
+            self._range_from_calibration()
         for ch in self.channels:
             skipped = [s for s in cfg.ESA_SEGMENTS if s[0] < ch.esa.min_freq_hz]
             if skipped:
                 print('NOTE [%s]: this ESA starts at %s - the range below is not measured.' % (ch.name, _hz(ch.esa.min_freq_hz)))
+        if self.range_from_calibration:
+            self.report_trust()
+
+    def _range_from_calibration(self):
+        """ESA_SEGMENTS from RANGE_START_HZ to the smallest of RANGE_STOP_CHOICES_HZ that reaches the highest frequency of
+        the detector response table (all rows, also those not used), at most the highest frequency of the bias tee
+        characterization. Several channels: the range every table reaches."""
+        cfg = self.cfg
+        tabs = [(ch, ch.cal['response_table']) for ch in self.channels if ch.cal.get('response_table') is not None]
+        if not tabs:
+            print('NOTE: RANGE_FROM_CALIBRATION: no detector response table - ESA_SEGMENTS as set in the script, and the '
+                  'detector response is NOT corrected.')
+            return
+        f_top = min(float(t['f'].max()) for _, t in tabs)
+        tee_top = min(float(ch.cal['tee_f_range'][1]) for ch, _ in tabs)
+        choices = sorted(float(x) for x in cfg.RANGE_STOP_CHOICES_HZ)
+        stop = next((c for c in choices if c >= 0.9 * f_top), choices[-1])
+        if stop > tee_top:
+            below = [c for c in choices if c <= tee_top]
+            stop = below[-1] if below else tee_top
+            print('NOTE: the bias tee characterization ends at %s: the measurement range stops there.' % _hz(tee_top))
+        old = list(cfg.ESA_SEGMENTS)
+        cfg.ESA_SEGMENTS = segments_for_range(old, float(cfg.RANGE_START_HZ), stop, float(cfg.RANGE_EXTRA_RBW_HZ))
+        print('\nMeasurement range from the detector calibration (highest response table frequency %s): %s - %s'
+              % (_hz(f_top), _hz(cfg.ESA_SEGMENTS[0][0]), _hz(cfg.ESA_SEGMENTS[-1][1])))
+        for i, (f0, f1, rbw, vbw, npts) in enumerate(cfg.ESA_SEGMENTS):
+            print('   segment %d: %9s - %-9s RBW %g Hz, VBW %g Hz, %d points' % (i, _hz(f0), _hz(f1), rbw, vbw, npts))
+        if cfg.ESA_SEGMENTS != old:
+            print('   (ESA_SEGMENTS of the script changed; a background taken with other segments cannot be used)')
+
+    def report_trust(self):
+        """Print which bands of the measurement range are calibrated (also saved in the log / h5)."""
+        for ch in self.channels:
+            if ch.cal.get('trust_unc_fn') is None:
+                print('Detector response [%s]: NOT corrected and NOT calibrated (no response_cal): the response of the '
+                      'detector is not known at any frequency.' % ch.name)
+                continue
+            segs = ch.segments(self.cfg)
+            text = trust_text(ch.name, ch.cal, segs[0][1], segs[-1][2])
+            print('\n' + text)
+            if not all(b[0] == CAL_FULL for b in trust_bands(ch.cal, segs[0][1], segs[-1][2])):
+                print('WARNING [%s]: part of the range is not fully calibrated (plots: grey bands, * in the summary).' % ch.name)
 
     def _resolve_calibrations(self):
         """Photodetector and bias tee calibration per channel. 'ask' = pop-up in a new session; a kept session reuses
         the choice made when it was opened (also 'none')."""
         for ch in self.channels:
             kept = ((self.session or {}).get('calibrations') or {}).get(ch.name)
-            ch.cal = resolve_calibrations(self.cfg, ch.spec, kept)
+            ch.cal = resolve_calibrations(self.cfg, ch.spec, kept, warn_range=not self.range_from_calibration)
             c = ch.cal
-            print('Calibration [%s]:\n   detector : %s\n   AC path  : %s\n   DC path  : %s'
-                  % (ch.name, c['pd_text'], c['loss_text'], c['dc_text']))
+            print('\nCalibration files [%s]:\n   detector       : %s\n   bias tee AC    : %s\n   bias tee DC    : %s\n'
+                  '   det. response  : %s\n' % (ch.name, c['pd_text'], c['loss_text'], c['dc_text'], c['response_text']))
 
     def _check_session(self, s):
         """A kept session only continues if every instrument is exactly as this script left it."""
@@ -839,19 +1216,18 @@ class RinSetup:
             action = ('The ESA input will be switched to DC coupling (needed for 1 kHz - 10 MHz).' if ch.esa.has_coupling
                       else 'Check the maximum DC input rating of this ESA.')
             if ask:
-                confirm('*** ESA SAFETY CHECK [%s] ***\n' % ch.name + self.wiring_text(ch) +
-                        '  %s\n  A DC-coupled ESA input must never see the DC level of the detector - it destroys the input.\n'
-                        '  Is the DC block (%s) connected between the bias tee AC output and the ESA RF input?'
-                        % (action, self.cfg.DC_BLOCK_NAME))
+                confirm('is the %s connected between the bias tee AC output and the ESA [%s] input?\n'
+                        % (self.cfg.DC_BLOCK_NAME, ch.name) + self.wiring_text(ch) +
+                        '%s\nA DC-coupled ESA input is destroyed by the detector DC level.' % action)
             else:
-                print('ESA [%s]: DC-block question NOT asked - it was confirmed at %s in this session and the wiring is '
-                      'taken to be unchanged:\n%s' % (ch.name, self.dc_block_time, self.wiring_text(ch)), end='')
+                print('ESA [%s]: DC block confirmed earlier in this session (%s), wiring taken as unchanged.'
+                      % (ch.name, self.dc_block_time))
             if ch.esa.has_coupling:
                 ch.esa.set_coupling('DC')
-                print('ESA [%s] input coupling: DC' % ch.name)
+                bt.detail('ESA [%s] input coupling: DC' % ch.name)
             ch.esa.setup(self.cfg)
             for e in ch.esa.errors():
-                print('  WARNING: ESA [%s] reports: %s' % (ch.name, e))
+                bt.warn('ESA [%s] reports: %s' % (ch.name, e))
         self.dc_block_confirmed = True
 
     def measure(self, what):
@@ -874,15 +1250,15 @@ class RinSetup:
                                          averages=cfg.ESA_AVERAGES,
                                          settings=ch.esa.snapshot(), errors=ch.esa.errors())
                     for e in segs[ch.name]['errors']:
-                        print('  WARNING: ESA [%s] reports: %s' % (ch.name, e))
+                        bt.warn('ESA [%s] reports: %s' % (ch.name, e))
                     est = rb['sweep_time_s'] * cfg.ESA_AVERAGES
                     if (ch.name, i) not in self.timing_shown:                     # once per session
                         self.timing_shown.add((ch.name, i))
-                        print('  [%s] %s - %s: %d sweeps of %.2f s (as reported by the ESA) = about %.0f s per measurement'
-                              % (ch.name, _hz(f0), _hz(f1), cfg.ESA_AVERAGES, rb['sweep_time_s'], est))
+                        bt.detail('  [%s] %s - %s: %d sweeps of %.2f s (as reported by the ESA) = about %.0f s'
+                                  % (ch.name, _hz(f0), _hz(f1), cfg.ESA_AVERAGES, rb['sweep_time_s'], est))
                         if 1e3 * est > 0.8 * cfg.ESA_TIMEOUT_MS:
-                            print('  WARNING [%s]: ESA_TIMEOUT_MS is only %.0f s - raise it, or use fewer averages / a '
-                                  'wider RBW.' % (ch.name, cfg.ESA_TIMEOUT_MS / 1e3))
+                            bt.warn('[%s] ESA_TIMEOUT_MS is only %.0f s - raise it, or use fewer averages / a '
+                                    'wider RBW.' % (ch.name, cfg.ESA_TIMEOUT_MS / 1e3))
                 for ch in active:
                     segs[ch.name]['v_before'], segs[ch.name]['v_before_std'] = ch.dc.read()
                 t0 = time.time()
@@ -904,18 +1280,19 @@ class RinSetup:
                         flags += '  <-- ESA OVERLOAD (status %d): raise ESA_REF_LEVEL_DBM / ESA_ATTEN_DB' % s['overload']
                     if what == 'laser' and abs(drift) > cfg.DC_DRIFT_WARN_FRAC * abs(s['v_dc']):
                         flags += '  <-- DC level drifted during the sweep'
-                    print('  [%s] %-10s %8s - %-8s RBW %-7s median %7.1f dBm/Hz   Vdc %8.4f V (%+.4f V)   %5.1f s%s'
-                          % (ch.name, what, _hz(s['start_hz']), _hz(s['stop_hz']), _hz(s['rbw_hz']),
-                             float(np.median(s['dbm'])) - 10 * np.log10(enbw), s['v_dc'], drift, dur, flags))
+                    print('  [%s] %-10s %8s - %-8s median %7.1f dBm/Hz   Vdc %.4f V   %4.1f s%s'
+                          % (ch.name, what, _hz(s['start_hz']), _hz(s['stop_hz']),
+                             float(np.median(s['dbm'])) - 10 * np.log10(enbw), s['v_dc'], dur, flags))
                     out['channels'][ch.name].append(s)
         out['t_end'] = datetime.now().isoformat()
+        bt.sweep_done()
         return out
 
     def measure_background(self):
-        bt.ask('BACKGROUND (noise floor of detector + bias tee + ESA, dark offset of the detector)\n'
-               '  BLOCK the laser beam / switch the laser off: NO light on the detector(s). Detector stays powered.')
+        bt.ask('BLOCK the laser: no light on the detector(s). The detector stays powered.\n'
+               '(Background: noise floor of detector + bias tee + ESA, and the dark offset.)')
         bg = self.measure('background')
-        bt.ask('Background done.  UNBLOCK the laser / switch it on and wait until it is stable.')
+        bt.ask('UNBLOCK the laser and wait until it is stable.')
         return bg
 
     def get_background(self):
@@ -933,7 +1310,7 @@ class RinSetup:
             elif source and os.path.isfile(source):
                 try:
                     bg = self._load_background(source)
-                    print('Background NOT measured again: the one of this session is used (BACKGROUND_EVERY_START = False).')
+                    print('Background: the one of this session is used.')
                     return bg
                 except Exception as e:
                     print('Background of this session cannot be used (%s) -> new background.' % e)
@@ -1039,6 +1416,9 @@ def compute_rin(cfg, spec, cal, laser, background=None):
     else:
         v_dark = float(spec['dark_offset_V'])
 
+    unc_fn, cal_fn = cal.get('trust_unc_fn'), cal.get('trust_calibrated_fn')
+    trust = lambda f: (np.asarray(unc_fn(f), float) if unc_fn else np.full(np.shape(f), np.nan),     # no response table:
+                       np.asarray(cal_fn(f), float) if cal_fn else np.zeros(np.shape(f)))             # nothing is calibrated
     cols = {key: [] for key in ('f', 'rbw', 'esa_dbm', 'bg_dbm', 'psd', 'bg_psd', 'loss_db', 'v_dc')}
     for n, s in enumerate(laser):
         f, enbw = s['f'], spec['noise_bw_factor'] * s['rbw_hz']
@@ -1090,6 +1470,7 @@ def compute_rin(cfg, spec, cal, laser, background=None):
            'rin_rms': float(np.sqrt(_trapz(np.nan_to_num(rin, nan=0.0), c['f']))),
            'valid_fraction': float(np.mean(np.isfinite(rin))), 'background': bool(have_bg.any()),
            'v_linear_max': cal['v_linear_max']}
+    res['unc_db'], res['calibrated'] = trust(c['f'])        # detector response: uncertainty [dB] and 1 = calibrated, 0 = not
 
     if cfg.BINS_PER_DECADE:
         fb, raw_b = log_bin(c['f'], rin_raw, cfg.BINS_PER_DECADE)
@@ -1103,6 +1484,7 @@ def compute_rin(cfg, spec, cal, laser, background=None):
     rin_b = np.where(np.isfinite(floor_b), np.where(above_b, raw_b - floor_b, np.nan), raw_b)
     res['binned'] = {'f': fb, 'rin_raw_db': _db(raw_b), 'rin_db': _db(rin_b), 'floor_db': _db(floor_b),
                      'psd_dbm_hz': _db(psd_b * 1e3), 'bg_psd_dbm_hz': _db(bg_psd_b * 1e3)}
+    res['binned']['unc_db'], res['binned']['calibrated'] = trust(fb)
     return res
 
 
@@ -1116,19 +1498,30 @@ def print_summary(cfg, name, spec, res):
     sat = '  <-- CLOSE TO SATURATION' if res['v_dc_mean'] > 0.9 * spec['pd_max_hiz_V'] else ''
     if not sat and res['v_dc_mean'] > res['v_linear_max']:
         sat = '  <-- above %.2f V, where the detector characterization showed it linear' % res['v_linear_max']
-    print('\n[%s] Vdc = %.4f V (dark %.4f V)%s  ->  P_avg = %.4g mW,  I_pd = %.4g mA,  shot-noise RIN = %.1f dBc/Hz'
-          % (name, res['v_dc_mean'], res['v_dark'], sat, 1e3 * res['p_avg_w'], 1e3 * res['i_pd_a'], res['rin_shot_db']))
+    shot = ('   shot-noise RIN %.1f dBc/Hz' % res['rin_shot_db']) if np.isfinite(res['rin_shot_db']) else ''
+    print('\n[%s] Vdc %.4f V (dark %.4f V) -> %.4g mW on the detector%s%s'
+          % (name, res['v_dc_mean'], res['v_dark'], 1e3 * res['p_avg_w'], shot, sat))
     if np.isfinite(res.get('p_other_arm_w', np.nan)):
-        print('[%s] other arm of the splitter (SPLIT_RATIO = %.4g): %.4g mW' % (name, cfg.SPLIT_RATIO, 1e3 * res['p_other_arm_w']))
+        bt.detail('[%s] other arm of the splitter (SPLIT_RATIO = %.4g): %.4g mW' % (name, cfg.SPLIT_RATIO, 1e3 * res['p_other_arm_w']))
     decades = [f for f in 10.0 ** np.arange(0, 12) if res['f'][0] <= f <= res['f'][-1]]
-    print('[%s] RIN (dBc/Hz): %s' % (name, '   '.join('%s: %.1f' % (_hz(f), rin_at(res, f)) for f in decades)))
-    print('[%s] integrated %s - %s: %.4g %% rms as measured, %.4g %% rms after background subtraction (%.0f %% of the '
-          'points are > %g dB above the background)'
-          % (name, _hz(res['f'][0]), _hz(res['f'][-1]), 100 * res['rin_rms_raw'], 100 * res['rin_rms'],
-             100 * res['valid_fraction'], cfg.MIN_ABOVE_BACKGROUND_DB))
+    finite_unc = np.isfinite(res['unc_db']) if 'unc_db' in res else np.zeros(len(res['f']), bool)
+
+    has_cal = 'calibrated' in res and np.isfinite(res['unc_db']).any()      # a response table was applied
+
+    def mark(f):                                           # '*' = RIN at a frequency where the response is not fully calibrated
+        sel = (res['f'] >= f / 1.1) & (res['f'] <= f * 1.1)
+        return '*' if has_cal and sel.any() and not np.all(res['calibrated'][sel] == CAL_FULL) else ''
+    print('[%s] RIN (dBc/Hz): %s' % (name, '   '.join('%s: %.1f%s' % (_hz(f), rin_at(res, f), mark(f)) for f in decades)))
+    if has_cal and not np.all(res['calibrated'] == CAL_FULL):
+        print('[%s] %sdetector response only weakly / not calibrated in part of the range: see the start of the log'
+              % (name, '* = ' if any(mark(f) for f in decades) else ''))
+    print('[%s] integrated %s - %s: %.4g %% rms (%.0f %% of the points > %g dB above the background)'
+          % (name, _hz(res['f'][0]), _hz(res['f'][-1]), 100 * res['rin_rms'], 100 * res['valid_fraction'],
+             cfg.MIN_ABOVE_BACKGROUND_DB))
+    bt.detail('[%s] integrated as measured (no background subtraction): %.4g %% rms' % (name, 100 * res['rin_rms_raw']))
     if res['background'] and res['valid_fraction'] < 0.5:
-        print('[%s] WARNING: most of the spectrum is at the measurement floor - more optical power, less ESA attenuation '
-              '(ESA_ATTEN_DB) or a lower ESA_REF_LEVEL_DBM is needed.' % name)
+        bt.warn('[%s] most of the spectrum is at the measurement floor: more optical power or a lower '
+                'ESA_REF_LEVEL_DBM is needed.' % name)
 
 
 # =============================================================================
@@ -1325,8 +1718,8 @@ def _hf_state(hf):
 
 
 def print_compare(name, c, hf):
-    print('[%s] %s' % (name, hf['correction_text']))
-    print('[%s] ESA - HighFinesse (%s), dB: %s' % (name, _hf_state(hf), format_bands(c)))
+    bt.detail('[%s] %s' % (name, hf['correction_text']))
+    print('[%s] ESA - HighFinesse, dB: %s' % (name, format_bands(c)))
 
 
 def collect_highfinesse(cfg, t_start, base):
@@ -1344,7 +1737,7 @@ def collect_highfinesse(cfg, t_start, base):
            '  ENTER when saved   s = continue without the HighFinesse comparison : ' % d)
     while True:
         bt.PROMPT_LOG.append((datetime.now().isoformat(), 'HighFinesse: save'))
-        ans = input('\n' + '=' * 78 + '\n' + msg).strip().lower()
+        ans = bt.prompt('\n' + '=' * 78 + '\n' + msg).strip().lower()
         if ans == 's':
             print('  no HighFinesse comparison for this measurement')
             return None
@@ -1425,8 +1818,8 @@ class HighFinessePython:
         self.source_file = lu.__file__
         st = self.lwa.status()
         if not lu.states_nominal(st['states']):
-            print('WARNING: HighFinesse instrument state %s is not nominal (digitizer / analyzer connected, in range)'
-                  % st['states'])
+            bt.warn('HighFinesse instrument state %s is not nominal (digitizer / analyzer connected, in range)'
+                    % st['states'])
         try:                                               # test capture: RIN mode? lineshape evaluated in this mode?
             cap = self.lwa.capture(self.datasets, min(self.timeout_s, 15.0), results=False)
         except lu.LWAError:
@@ -1439,10 +1832,10 @@ class HighFinessePython:
         if lu.detect_scale(cap['noise']['y']) != 'db':
             raise RuntimeError('The HighFinesse GUI is in FN mode: set Analyzer -> Noise mode = RIN, then start again')
         self.n_points = len(cap['noise']['y'])
-        print('HighFinesse (Python, %s): RIN mode, %d lines %s - %s, test capture %.2f s, state %s'
-              % (os.path.basename(self.lwa.gui_path or 'LWA_Control.exe'), self.n_points, _hz(cap['noise']['x'][0]),
-                 _hz(cap['noise']['x'][-1]), cap['duration_s'], st['states']))
-        print('  Keep the HighFinesse GUI on Digitizer Averaging = OFF (Python averages; this cannot be read remotely)')
+        bt.detail('HighFinesse (Python, %s): RIN mode, %d lines %s - %s, test capture %.2f s, state %s'
+                  % (os.path.basename(self.lwa.gui_path or 'LWA_Control.exe'), self.n_points, _hz(cap['noise']['x'][0]),
+                     _hz(cap['noise']['x'][-1]), cap['duration_s'], st['states']))
+        print('HighFinesse: connected, RIN mode. Keep its Digitizer Averaging OFF (cannot be checked remotely).')
         self._thread, self._result, self._error = None, None, None
 
     def acquire(self, n, stop=None):
@@ -1476,13 +1869,13 @@ class HighFinessePython:
         self._thread.join()
         self._thread = None
         if self._error is not None:
-            print('  WARNING: HighFinesse capture failed (%s) - no HighFinesse comparison for this measurement'
-                  % self._error)
+            bt.warn('HighFinesse capture failed (%s) - no HighFinesse comparison for this measurement' % self._error)
             return None
         m = self._result
-        print('  HighFinesse: %d captures (power-averaged) in %.1f s, %.2f s each%s'
-              % (m['n'], m['duration_s'], m['duration_s'] / m['n'],
-                 '' if m['states_nominal'] else '  <-- instrument state NOT nominal during the captures'))
+        bt.detail('  HighFinesse: %d captures (power-averaged) in %.1f s, %.2f s each'
+                  % (m['n'], m['duration_s'], m['duration_s'] / m['n']))
+        if not m['states_nominal']:
+            bt.warn('HighFinesse instrument state was NOT nominal during the captures')
         return m
 
     def abort(self):
@@ -1509,7 +1902,7 @@ def hf_from_python(cfg, meas, base=None, write_txt=False):
     if write_txt and base:
         path = base + '_highfinesse.txt'
         lu.write_gui_format(path, nz['x'], nz['y'], fn=False, n_avg=n, averaging='power', t=t0)
-        print('  Saved: %s' % path)
+        bt.detail('  Saved: %s' % path)
     return {'file': os.path.normpath(path) if path else 'HighFinesse Python capture (power average of %d)' % n,
             'header': header, 'f': np.asarray(nz['x'], float), 'db': np.asarray(nz['y'], float),
             'binned_export': False, 'image': None, 'source': 'python', 'av_count': n, 'n_captures': n,
@@ -1601,6 +1994,7 @@ def make_compare_report(cfg, label, stamp, results, hf, cmp, base_path, lims=Non
         spread = [3.0]
         for i, (name, res) in enumerate(results.items()):
             c, b, d = bt.CATEGORICAL[i], res['binned'], cmp[name]
+            shade_uncalibrated((ax1, ax2), b, name)
             ax1.plot(b['f'], b['rin_db'], color=c, lw=1.4, label='%s  RIN (ESA, background subtracted)' % name)
             if np.isfinite(b['floor_db']).any():
                 ax1.plot(b['f'], b['floor_db'], ':', color=c, lw=1.0, label='%s  ESA measurement floor' % name)
@@ -1701,8 +2095,12 @@ def load_rin_h5(path):
         for name, g in h['channels'].items():
             res = {k: float(v) for k, v in g.attrs.items() if isinstance(v, (float, int, np.floating, np.integer))}
             for col, key in CSV_COLUMNS:
-                res[key] = g[col][()]
-            res['binned'] = {key: g['binned'][col][()] for col, key in BINNED_COLUMNS}
+                if key in OPTIONAL_COLUMNS and col not in g:
+                    res[key] = np.full(len(g['frequency_Hz']), np.nan if key == 'unc_db' else 0.0)
+                else:
+                    res[key] = g[col][()]
+            res['binned'] = {key: (g['binned'][col][()] if col in g['binned'] else np.full(len(g['binned/frequency_Hz']), np.nan))
+                             for col, key in BINNED_COLUMNS}
             results[name] = res
     stamp = os.path.basename(path).split('_rin_data')[0]
     return cfg, label, stamp, t_start, results
@@ -1742,11 +2140,14 @@ def compare_saved(esa_h5, hf_txt, max_gap_min=30.0, show=False, db_averaging_cor
 CSV_COLUMNS = [('frequency_Hz', 'f'), ('rbw_Hz', 'rbw'), ('esa_dBm', 'esa_dbm'), ('background_dBm', 'bg_dbm'),
                ('esa_psd_dBm_Hz', 'psd_dbm_hz'), ('background_psd_dBm_Hz', 'bg_psd_dbm_hz'), ('ac_path_loss_dB', 'loss_db'),
                ('v_dc_V', 'v_dc'), ('optical_noise_W2_Hz', 'opt_psd_w2_hz'), ('rin_as_measured_dBc_Hz', 'rin_raw_db'),
-               ('rin_dBc_Hz', 'rin_db'), ('measurement_floor_dBc_Hz', 'floor_db')]
+               ('rin_dBc_Hz', 'rin_db'), ('measurement_floor_dBc_Hz', 'floor_db'),
+               ('response_uncertainty_dB', 'unc_db'), ('response_calibrated', 'calibrated')]    # 1 = calibrated, 0.5 = weakly, 0 = not
+OPTIONAL_COLUMNS = ('unc_db', 'calibrated')            # files saved before these existed do not have them
 
 
 BINNED_COLUMNS = [('frequency_Hz', 'f'), ('esa_psd_dBm_Hz', 'psd_dbm_hz'), ('background_psd_dBm_Hz', 'bg_psd_dbm_hz'),
-                  ('rin_as_measured_dBc_Hz', 'rin_raw_db'), ('rin_dBc_Hz', 'rin_db'), ('measurement_floor_dBc_Hz', 'floor_db')]
+                  ('rin_as_measured_dBc_Hz', 'rin_raw_db'), ('rin_dBc_Hz', 'rin_db'), ('measurement_floor_dBc_Hz', 'floor_db'),
+                  ('response_uncertainty_dB', 'unc_db'), ('response_calibrated', 'calibrated')]
 
 
 def save_csv(path, res, columns=CSV_COLUMNS):
@@ -1755,7 +2156,7 @@ def save_csv(path, res, columns=CSV_COLUMNS):
         w.writerow([name for name, _ in columns])
         for row in zip(*[res[key] for _, key in columns]):
             w.writerow(['%.9g' % x for x in row])
-    print('  Saved: %s' % path)
+    bt.detail('  Saved: %s' % path)
 
 
 _shown_fig = []        # the plot window of the previous measurement (closed when the next one is shown)
@@ -1771,7 +2172,7 @@ def _finish(fig, base_path, show):
     for ext in ('pdf', 'svg'):
         p = '%s.%s' % (base_path, ext)
         fig.savefig(p, bbox_inches='tight', facecolor=fig.get_facecolor())
-        print('  Saved: %s' % p)
+        bt.detail('  Saved: %s' % p)
     if show:
         _shown_fig.append(fig)
         fig.show()
@@ -1780,8 +2181,24 @@ def _finish(fig, base_path, show):
         plt.close(fig)
 
 
+def shade_uncalibrated(axes, r, name=''):
+    """Grey bands over the frequencies where the detector response is only weakly calibrated (light) or not calibrated
+    (darker) (binned result r); labels on the first axis only. Nothing when no response table was applied."""
+    unc, cal = np.asarray(r.get('unc_db', np.nan), float), np.asarray(r.get('calibrated', np.nan), float)
+    if np.ndim(unc) == 0 or not np.isfinite(unc).any():
+        return
+    for level, alpha, text in ((CAL_WEAK, 0.14, 'detector response WEAKLY calibrated (rows applied, not verified)'),
+                               (CAL_NONE, 0.28, 'detector response NOT calibrated (held value)')):
+        band = cal == level
+        if band.any():
+            for k, ax in enumerate(axes):
+                ax.fill_between(r['f'], 0, 1, where=band, transform=ax.get_xaxis_transform(), step='mid', color=bt.MUTED,
+                                alpha=alpha, lw=0, label=('%s  %s' % (name, text)) if k == 0 else None)
+
+
 def make_rin_report(cfg, label, stamp, results, base_path, show=False, lims=None):
     """RIN (top) and the ESA noise density it was computed from (bottom), log-binned. Saved as PDF and SVG.
+    Grey band: the detector response is not calibrated there; the lighter band around the RIN is its uncertainty.
     lims = ((f_min, f_max), (rin_min, rin_max)): the axes of the HighFinesse plots (rin_plot_limits)."""
     with plt.rc_context({'pdf.fonttype': 42, 'font.family': 'sans-serif', 'font.size': 9}):
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.5, 7.8), sharex=True, gridspec_kw={'height_ratios': [3, 2]})
@@ -1789,7 +2206,11 @@ def make_rin_report(cfg, label, stamp, results, base_path, show=False, lims=None
         info = []
         for i, (name, res) in enumerate(results.items()):
             c, r = bt.CATEGORICAL[i], res['binned']
+            shade_uncalibrated((ax1, ax2), r, name)
             ax1.plot(r['f'], r['rin_db'], '-', color=c, lw=1.4, label='%s  RIN' % name)
+            if 'unc_db' in r and np.isfinite(r['unc_db']).any():
+                ax1.fill_between(r['f'], r['rin_db'] - r['unc_db'], r['rin_db'] + r['unc_db'], color=c, alpha=0.18, lw=0,
+                                 label='%s  uncertainty of the detector response (table)' % name)
             if np.isfinite(r['floor_db']).any():
                 ax1.plot(r['f'], r['floor_db'], ':', color=c, lw=1.2, label='%s  measurement floor (laser blocked)' % name)
             if np.isfinite(res['rin_shot_db']):
@@ -1922,7 +2343,7 @@ def write_rin_h5(path, cfg, R, label, laser, background, results, log_idx, promp
                 _write_segments(g.create_group('background'), background['channels'][ch.name])
         if hfm:
             _write_highfinesse(hf.create_group('highfinesse'), cfg, hfm, cmp)
-    print('  HDF5 saved: %s' % path)
+    bt.detail('  HDF5 saved: %s' % path)
 
 
 def load_background(h5_path, channel):
@@ -1948,19 +2369,23 @@ def run_measurement(R, label, background):
     folder = prepare_label_folder(cfg, label)            # normally already made by main() when the label was chosen
     base = os.path.join(folder, stamp + '_rin')
     log_idx, prompt_idx = len(R.tee.lines), len(bt.PROMPT_LOG)
-    print('\nMeasuring RIN  [%s]  ->  %s' % (label, folder))
+    print('\nMeasuring RIN  [%s]' % label)
+    for ch in R.channels:                                  # keep it in front of the data being taken
+        if ch.cal.get('trust_unc_fn') is not None and R.range_from_calibration:
+            segs = ch.segments(cfg)
+            for level, a, b, u0, u1 in trust_bands(ch.cal, segs[0][1], segs[-1][2]):
+                if level != CAL_FULL:
+                    print('NOTE [%s]: %s - %s is %s' % (ch.name, _hz(a), _hz(b), 'only WEAKLY calibrated (table rows applied, '
+                          'not verified)' if level == CAL_WEAK else 'NOT calibrated (response held)'))
     hfm = cmp = None
     python_hf = cfg.COMPARE_HIGHFINESSE and R.hf is not None
     if cfg.COMPARE_HIGHFINESSE and not python_hf:
-        bt.ask('HIGHFINESSE: START its RIN measurement now (same laser, other arm of the splitter), with averaging on.\n'
-               '  The ESA measurement starts when you press ENTER; save the HighFinesse file ("raw data") and a\n'
-               '  screenshot AFTER it, in  %s\n'
-               '  (The HighFinesse averages in dB, so its noise reads low; the comparison corrects that using the\n'
-               '  Av count written in the HighFinesse file.)' % highfinesse_dir(cfg, folder))
+        bt.ask('START the HighFinesse RIN measurement now (averaging on). The ESA starts when you press ENTER.\n'
+               'Afterwards save its "raw data" file and a screenshot in  %s' % highfinesse_dir(cfg, folder))
     t_start = time.time()
     if python_hf:                                          # captured while the ESA sweeps, power-averaged
         n_hf = hf_n_average(cfg, cfg.ESA_AVERAGES)
-        print('  HighFinesse: %d single captures read from Python while the ESA sweeps (power average, as the ESA)' % n_hf)
+        bt.detail('  HighFinesse: %d single captures read from Python while the ESA sweeps (power average)' % n_hf)
         R.hf.start(n_hf)
     try:
         laser = R.measure('laser')
@@ -1972,7 +2397,7 @@ def run_measurement(R, label, background):
         meas = R.hf.join()
         if meas:
             hfm = hf_from_python(cfg, meas, base, getattr(cfg, 'HF_WRITE_GUI_TXT', True))
-            print('  %s' % hfm['correction_text'])
+            bt.detail('  %s' % hfm['correction_text'])
     elif cfg.COMPARE_HIGHFINESSE:
         hfm = collect_highfinesse(cfg, t_start, base)
     results = {}
@@ -1984,7 +2409,6 @@ def run_measurement(R, label, background):
         cmp = {name: compare_highfinesse(cfg, res, hfm) for name, res in results.items()}
         for name, c in cmp.items():
             print_compare(name, c, hfm)
-    print('\nSaving ...')
     write_rin_h5(base + '_data.h5', cfg, R, label, laser, background, results, log_idx, prompt_idx, hfm, cmp)  # data first
     R.last_h5 = base + '_data.h5'                          # holds the background: a kept session reuses it
     for ch in R.channels:
@@ -1994,7 +2418,7 @@ def run_measurement(R, label, background):
             try:
                 bt.save_screenshot_png(ch.esa.drv, '%s_%s_esa.png' % (base, ch.name))
             except Exception as e:                         # a screenshot must never lose the measurement
-                print('  warning: screenshot failed (%s)' % e)
+                bt.warn('screenshot failed (%s)' % e)
     try:
         close_shown_plots()
         if hfm:
@@ -2002,7 +2426,9 @@ def run_measurement(R, label, background):
         else:
             make_rin_report(cfg, label, stamp, results, base, show=cfg.SHOW_PLOTS)
     except Exception as e:
-        print('  warning: plot failed (%s) - the data are saved in the h5 file' % e)
+        bt.warn('plot failed (%s) - the data are saved in the h5 file' % e)
+    print('Saved: %s_*  (h5, csv, plots, log)' % base)
     with open(base + '_log.txt', 'w', encoding='utf-8') as fh:
         fh.write('\n'.join(R.tee.lines[log_idx:]) + '\n')
+    bt.sweep_done(notify=True)
     return results

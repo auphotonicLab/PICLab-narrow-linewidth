@@ -1,80 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-RIN measurement with photodetector + bias tee (1 kHz - 10 MHz)
-==============================================================
+RIN measurement with photodetector + bias tee + ESA (500 Hz - 10 or 30 MHz, from the detector's response calibration; the
+log, plots and files say which part is calibrated). Settings here, everything else in rin_utils.py.
 
-Same layout as bias_tee_characterization.py / bias_tee_utils.py:
-    rin_measurement.py   <- this file: settings (edit, then run it)
-    rin_utils.py         <- all instrument handling, the conversion to optical power / RIN, plotting and saving
-
-Wiring of one channel (CHANNELS: one entry per detector; add a second entry to measure two at the same time)
-    PD output  ->  bias tee AC+DC input
-    bias tee AC output  ->  DC block  ->  ESA RF input (DC-coupled)
+Wiring
+    detector  ->  bias tee AC+DC input
+    bias tee AC output  ->  EF500 DC block  ->  ESA (DC-coupled)
     bias tee DC output  ->  Keithley 2450 HI / LO (0 A source = high-Z voltmeter)
 
-How to use
-    1. Fill in CHANNELS (IP addresses) and SAVE_FOLDER.
-    2. Run the script. A pop-up asks for a label; everything is saved in  SAVE_FOLDER/<label>/  (HIGHFINESSE_SOURCE =
-       'file': the HighFinesse files go in SAVE_FOLDER/<label>/HighFinesse/, created right after the label pop-up;
-       'python': the HighFinesse GUI must be running in RIN mode, nothing is saved by hand):
-           <timestamp>_rin_data.h5           all data (raw ESA traces, background, DC readings, settings, script sources)
-           <timestamp>_rin_<channel>.csv     every ESA point: frequency, ESA noise, optical noise, RIN
-           <timestamp>_rin_<channel>_binned.csv   the same averaged in BINS_PER_DECADE logarithmic bins
-           <timestamp>_rin.pdf/.svg          RIN + the ESA noise density it was computed from (binned)
-           <timestamp>_rin_<channel>_esa.png screenshot of the ESA
-           <timestamp>_rin_log.txt           console log
-    3. Pick the calibrations in the pop-ups (photodetector *_HiZ.h5, bias tee characterization folder; once per
-       session, Cancel = none - see pd_cal / bias_tee_cal in CHANNELS).
-       Answer the questions (DC block, block the laser for the background; Keithley unplug / reconnect only if it
-       is not in high-Z mode). Then N_MEASUREMENTS are taken in a row without any question; afterwards you can ask
-       for more (same or new label, any number) and still nothing is asked again, reset or re-wired.
+Run with  py -3 rin_measurement.py . At the start: choose the bias tee and the detector (buttons) and a label.
+Everything is saved in SAVE_FOLDER/<label>/: <timestamp>_rin_data.h5 (all data), _rin_<channel>.csv (+ _binned),
+plots, ESA screenshot, log.
 
-Session (what is asked when the script is started again)
-    A NEW session always asks the DC-block question and measures the background.
-    Quit with  k  to KEEP the session open: the next start continues it and skips whatever the switches
-    ASK_DC_BLOCK_EVERY_START / BACKGROUND_EVERY_START (False = skip) allow.
-    The session is closed - and everything is asked again at the next start, whatever the switches say - by
-        * quitting with  q , an error, Ctrl+C or a closed console (it only stays open after a clean  k )
-        * SESSION_TIMEOUT_H without a start
-        * an instrument that is not exactly as the script left it (somebody used the ESA or the Keithley)
-        * a change of CHANNELS.
-    The script cannot see cables: do not touch the RF / DC cabling while a session is kept open.
+RIN = S_voc / V_dc^2:
+    V_dc   Keithley (Hi-Z) reading, dark level subtracted
+    S_voc  ESA power / (1.065 RBW) x bias tee + DC block loss x 50 ohm x ((50 + R) / 50)^2, R = detector output
+           resistance (PDA05CF2 50 ohm, HP11982A effective 276 ohm: see DETECTORS)
+The detector's V/mW only sets the optical power; it cancels in RIN. With response_cal (absolute_response_test.py) the
+detector's measured AC/DC error vs frequency is removed as well.
 
-What is computed (rin_utils.compute_rin)
-    DC: no current flows in the DC path, so the Keithley reads the OPEN-CIRCUIT (Hi-Z) detector voltage
-            P_avg = (V_dc - V_dark) / K          K = V/W of the photodetector characterization (or G x R); V_dc is
-                                                 corrected to the reading without the bias tee (its stage 3)
-    AC: the ESA (50 ohm) and the 50 ohm output resistor of the detector halve the voltage, the trace is power in the RBW
-            S_voc(f) = P_esa(f) / (1.065 RBW) x loss x 50 ohm x 4            V^2/Hz open-circuit detector voltage noise
-            S_P(f)   = S_voc / K^2                                          W^2/Hz optical power noise
-            RIN(f)   = S_P / P_avg^2                                        1/Hz, single-sided -> dBc/Hz
-    K cancels in RIN: it only sets the absolute optical powers (and the TIA gain the shot-noise line). What does
-    matter is the factor 4 (Hi-Z DC against 50 ohm AC), the AC path loss of bias tee + DC block (stage 2 of its
-    characterization) and the noise bandwidth of the RBW.
-    The background (laser blocked) is subtracted in linear power; points less than MIN_ABOVE_BACKGROUND_DB above it are
-    dropped from 'rin' (the csv / h5 also hold the RIN as measured and the floor).
-
-What is done with the HighFinesse (COMPARE_HIGHFINESSE)
-    HIGHFINESSE_SOURCE = 'python' (default): no export and no question. The HighFinesse spectra are read from the
-    running HighFinesse GUI by HighFinesse_LWA/lwa_utils.py while the ESA sweeps: ESA_AVERAGES single captures
-    (HF_AVERAGES), averaged in LINEAR power like the ESA's sweeps - so no dB-averaging correction is needed (0 dB).
-    The GUI must be in RIN mode (checked at the start) with its own Averaging Off. Every capture is in the h5.
-    HIGHFINESSE_SOURCE = 'file': as before - you start the HighFinesse with its own averaging and save a "raw data"
-    export; it averages in dB, so its noise is CORRECTED (HIGHFINESSE_DB_AVERAGING_CORRECTION below: +2.33 dB at
-    Av count 20, +2.17 dB at 10, 0 at 1).
-    Either way the FFT lines (50 Hz apart) are averaged in LINEAR units in the same log bins as the ESA RIN and
-    compared: 'ESA - HighFinesse'. Every output says which correction was added (if any).
-
-Safety
-    * ESA: the input is switched to DC coupling only after 'yes' to the DC-block question (given in this session), and
-      back to AC coupling when the script ends (also after an error / Ctrl+C).
-    * Keithley: always a 0 A source / high-Z voltmeter. Its state is read at every start and it is only reset (*RST,
-      with the question to unplug the bias tee DC port) if it is NOT already in that mode - no switch turns that
-      off. The script leaves it running as voltmeter, so later starts (also of a new session) do not reset it and
-      the banana cables stay in. RESET_KEITHLEY_EVERY_START = True forces a reset at every start.
-      With a 100 kohm resistor in series at the bias tee DC connector (DC_PORT_SERIES_R_OHM = 100e3) even a reset is
-      harmless and you are never asked to unplug.
+Session: a start with 'k' at the end keeps the session; the next start then skips the DC-block question and the
+background. Any error, 'q', a change of instrument state or of CHANNELS starts a new session. Do not touch the
+cabling while a session is kept.
 """
 
 import os
@@ -86,176 +34,310 @@ import rin_utils as rin
 # Settings
 # =============================================================================
 
-# --- channels: one detector + bias tee + ESA + Keithley each (all measured at the same time) ---
+# --- detector on the ESA chain: 'ask' = buttons at the start, a key of DETECTORS, or None (CHANNELS as written) ---
+DETECTOR = 'ask'
+_PD_DIR = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Photodetector'
+DETECTORS = {   # only detectors with a characterization; also used by rin_comparison_test.py, absolute_response_test.py
+    'PDA05CF2': dict(
+        pd_model='PDA05CF2_SM1FCA2',             # dut name of the characterization (DET1 + SM1FCA2 adapter)
+        output_ohm=50.0,                         # Thevenin output resistance (data sheet)
+        max_hiz_V=10.0,                          # saturation into Hi-Z
+        tia_hiz_V_A=10e3,                        # transimpedance into Hi-Z (shot-noise line)
+        cal_HiZ=_PD_DIR + r'\2026-10-16_16-37-30_PDA05CF2_SM1FCA2_1550nm_HiZ.h5',   # 6.964 V/mW, linear to 8.5 V
+        cal_50ohm='',                            # none: on a 50 ohm input the Hi-Z one is scaled by 50 / (50 + R)
+        response_cal=r'C:\Users\Group Login\Documents\Jeppe_Surrow\AM_response\absolute_AM_response_PDA05CF2_full_bw\2026-11-03_10-58-07_response.csv', # absolute response (absolute_response_test.py *_response.csv), '' = none
+        bandwidth_hz=150e6,                       # None = unknown: absolute_response_test.py asks (data sheet value, e.g. 150e6)
+        max_power_mW=1.2),
+    'HP11982A': dict(
+        pd_model='HP11982A_Bias_tee_setup',
+        output_ohm=276.0,                        # EFFECTIVE: Hi-Z (0.9749 V/mW) / 50 ohm (0.1496 V/mW) = 6.52 -> 276 ohm.
+                                                 # Leaves the HP ~1-1.5 dB high (AM test 2026-10-22)
+        max_hiz_V=4.4,                           # clips at 4.4-4.5 V
+        tia_hiz_V_A=None,                        # unknown -> no shot-noise line
+        cal_HiZ=_PD_DIR + r'\2026-10-22_15-09-37_HP11982A_Bias_tee_setup_1550nm_HiZ.h5',   # through the bias tee
+        cal_50ohm=_PD_DIR + r'\2026-10-22_15-47-57_HP11982A_50_Ohm_to_scope_1550nm_50ohm.h5',
+        response_cal= r'C:\Users\Group Login\Documents\Jeppe_Surrow\AM_response\absolute_AM_response_HP11982A_full_bw\2026-11-04_11-46-33_response.csv', # r'C:\\Users\\Group Login\\Documents\\Jeppe_Surrow\\AM_response\\absolute_AM_response_HP11982A\\2026-10-27_14-59-07_response.csv', # absolute response (absolute_response_test.py *_response.csv), '' = none
+        bandwidth_hz=15e9,                       # None = unknown: absolute_response_test.py asks
+        max_power_mW=3.3),                       # characterized range (data sheet: 1.5 mW operating peak)
+    'PDA10D2_SM1FCA2': dict(                     # the same detector with the two fibre adapters it was characterized with
+        pd_model='PDA10D2_SM1FCA2',
+        output_ohm=50.0,                         # Thevenin output resistance (data sheet)
+        max_hiz_V=10.0,                          # saturation into Hi-Z (V_max 10.2 V in the characterization)
+        tia_hiz_V_A=10e3,                        # transimpedance into Hi-Z (TIA_GAIN of the characterization)
+        cal_HiZ=_PD_DIR + r'\2026-11-03_09-27-54_PDA10D2_SM1FCA2_1550nm_HiZ.h5',   # 7.38 V/mW, 1 % compression at 0.62 mW
+        cal_50ohm='',                            # none: on a 50 ohm input the Hi-Z one is scaled by 50 / (50 + R)
+        response_cal=r"C:\Users\Group Login\Documents\Jeppe_Surrow\AM_response\absolute_AM_response_PDA10D2_SM1FCA2_full_bw\2026-11-03_12-48-29_response.csv",                         # not calibrated yet (absolute_response_test.py *_response.csv)
+        bandwidth_hz=25e6,                       # data sheet: the absolute response test keeps its tones below it
+        max_power_mW=1.5),                       # characterized range
+    'PDA10D2_S120-APC': dict(
+        pd_model='PDA10D2_S120-APC',
+        output_ohm=50.0,
+        max_hiz_V=10.0,                          # V_max 10.3 V in the characterization
+        tia_hiz_V_A=10e3,
+        cal_HiZ=_PD_DIR + r'\2026-11-03_09-33-50_PDA10D2_S120-APC_1550nm_HiZ.h5',   # 5.63 V/mW, 1 % compression at 0.82 mW
+        cal_50ohm='',
+        response_cal=r"C:\Users\Group Login\Documents\Jeppe_Surrow\AM_response\absolute_AM_response_PDA10D2_S120-APC_full_bw\2026-11-04_13-41-58_response.csv",                         # not calibrated yet
+        bandwidth_hz=25e6,
+        max_power_mW=2.7),
+}
+
+# --- bias tee in the chain: 'ask' = buttons at the start (same window as the detector), or a key of BIAS_TEES ---
+BIAS_TEE = 'ask'                                 # None = BIAS_TEE_CAL below
+_BT_DIR = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee'
+BIAS_TEES = {   # characterization folder of each bias tee (newest stage 2 = AC loss, newest stage 3 = DC reading)
+    'No1': dict(cal=_BT_DIR + r'\No1\No1_Characterization_100Hz_90MHz_AC_inc_DC', note='100 Hz - 90 MHz, 2026-11-02'),
+    'No2': dict(cal=_BT_DIR + r'\No2\No2_Characterization_100Hz_90MHz_AC_inc_DC', note='100 Hz - 90 MHz, 2026-10-30'),
+    'No3': dict(cal=_BT_DIR + r'\No3\No3_Characterization_100Hz_90MHz_AC_inc_DC', note='100 Hz - 90 MHz, 2026-10-30'),
+}
+BIAS_TEE_CAL = BIAS_TEES['No1']['cal']           # only where nothing is chosen: pop-up preselect (DETECTOR None)
+
+# --- channels: one detector + bias tee + ESA + Keithley each. With DETECTOR set, the detector entries of the first
+# channel and both calibrations come from DETECTORS / BIAS_TEES ---
 CHANNELS = [
     dict(name='PD1',
-         esa='fsw', esa_ip='192.168.1.7',        # 'fsw' = R&S FSW50, 'ssa' = Siglent SSA3021X (>= 9 kHz, untested here)
-         keithley_ip='192.168.1.151',            # Keithley 2450 on this bias tee's DC port
-         pd_model='',                            # detector + fibre adapter as in the pd_cal file name, e.g. 'PDA05CF2_SM1FCA2'
-                                                 # ('' = no check). The V/mW depends on the adapter: a warning if they differ
-         wavelength_nm=None,                     # free, saved with the data
-         pd_cal='ask',                           # photodetector characterization (Photodetector/photodetector_characterization.py,
-                                                 # *_HiZ.h5): its measured V/W gives the optical power, its TIA gain the shot
-                                                 # noise. 'ask' = pop-up once per session (Cancel = none), a path, or None
-         pd_cal_preselect=r'C:\Users\Group Login\Documents\Jeppe_Surrow\Photodetector'
-                          r'\2026-10-16_16-37-30_PDA05CF2_SM1FCA2_1550nm_HiZ.h5',   # highlighted in the pd_cal pop-up
-                                                 # (DET1 + SM1FCA2); '' = the newest *_HiZ.h5
-         responsivity_A_W=None,                 # only without pd_cal: responsivity at the laser wavelength (data sheet curve)
-         transimpedance_V_A=None,                # only without pd_cal: transimpedance gain into HIGH-Z (PDA05CF2: 10 kV/A)
-         pd_output_ohm=50.0,                     # series output resistor of the detector
-         pd_max_hiz_V=10.0,                      # saturation into Hi-Z
-         dark_offset_V=0.0,                      # only used with BACKGROUND = 'none' (otherwise measured)
-         bias_tee_cal='ask',                     # bias tee characterization FOLDER (bias_tee_characterization.py): stage 2 =
-                                                 # loss of bias tee + DC block vs frequency, stage 3 = DC reading through the
-                                                 # tee vs direct. 'ask' = pop-up once per session (Cancel = none), a folder
-                                                 # (or one stage-2 *_data.h5), or None
-         bias_tee_cal_preselect=r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee\Bias_tee_no_1_full_charac_inc_DC',
-                                                 # the bias_tee_cal pop-up opens in this folder; '' = the newest run
-         ac_path_loss_db=0.0,                   # only without bias_tee_cal: loss in dB, or (freqs_Hz, loss_dB)
-         noise_bw_factor=1.065),                 # noise bandwidth of the RBW filter / RBW (Gaussian filter: 1.065)
-    # dict(name='PD2', esa='ssa', esa_ip='192.168.1.11', keithley_ip='192.168.1.xxx', ...),
+         esa='fsw', esa_ip='192.168.1.7',        # 'fsw' = R&S FSW50, 'ssa' = Siglent SSA3021X (>= 9 kHz, untested)
+         keithley_ip='192.168.1.151',
+         pd_model='', wavelength_nm=None,
+         pd_cal='ask',                           # 'ask' = pop-up, a path, or None
+         pd_cal_preselect='',
+         responsivity_A_W=None, transimpedance_V_A=None,   # only without pd_cal
+         pd_output_ohm=50.0, pd_max_hiz_V=10.0,
+         dark_offset_V=0.0,                      # only with BACKGROUND = 'none'
+         bias_tee_cal='ask', bias_tee_cal_preselect=BIAS_TEE_CAL,
+         ac_path_loss_db=0.0,                    # only without bias_tee_cal
+         noise_bw_factor=1.065),                 # Gaussian RBW filter
 ]
 
 # --- saving ---
 SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\RIN'
-DEFAULT_SAVE_LABEL = ''           # pre-filled text in the label pop-up
-PD_CAL_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Photodetector'    # where the pd_cal pop-up opens
-BIAS_TEE_CAL_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee'   # where the bias_tee_cal pop-up opens
-                                                                                # (inside its newest characterization)
-SAVE_SCREENSHOTS = True           # ESA screenshot after each measurement
-SHOW_PLOTS = True                 # show the RIN plot after each measurement
+DEFAULT_SAVE_LABEL = ''
+PD_CAL_FOLDER = _PD_DIR                          # where the pop-ups open (DETECTOR = None)
+BIAS_TEE_CAL_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee'
+SAVE_SCREENSHOTS = True
+SHOW_PLOTS = True
+VERBOSE = False                                  # True: print every detail (they are always in the log / h5)
+PROMPT_SOUND = True                              # beep when a sweep has finished and the script waits for you (silent until
+                                                 # the first sweep ends); also for rin_comparison_test.py, absolute_response_test.py
 
 # --- series ---
-N_MEASUREMENTS = 1                # measurements taken in a row without any question (each saved separately)
-PAUSE_BETWEEN_S = 0.0             # wait between the measurements of a series
+N_MEASUREMENTS = 6                               # taken in a row without questions
+PAUSE_BETWEEN_S = 0.0
 
-# --- session: what is asked again when the script is STARTED again (see 'Session' above) ---
-# True = at every start of the script. False = only in a new session; a start that continues a kept session skips it.
-# A NEW session always does both, whatever is set here.
-ASK_DC_BLOCK_EVERY_START = False      # the DC-block question
-BACKGROUND_EVERY_START = False        # the background measurement (block / unblock the laser)
-SESSION_TIMEOUT_H = 8                 # a kept session that was not used for this long is closed
-# The Keithley does not follow the session: it is reset (with the unplug / reconnect question) only when it is found
-# NOT in high-Z voltmeter mode. True here forces the reset at every start.
-RESET_KEITHLEY_EVERY_START = False
+# --- session (a NEW session always asks the DC-block question and measures the background) ---
+ASK_DC_BLOCK_EVERY_START = False
+BACKGROUND_EVERY_START = False
+SESSION_TIMEOUT_H = 8
+RESET_KEITHLEY_EVERY_START = False               # otherwise reset only when it is not a high-Z voltmeter
 
-# --- ESA: (start Hz, stop Hz, RBW Hz, VBW Hz[, points]); RMS detector, power average ---
-# Several entries = several sweeps stitched together (each converted with its own RBW, the shared boundary point is
-# taken once; the log bins then average across the boundary). Points per segment: the 5th entry, else ESA_POINTS.
-# Present choice: one point per RBW in both segments.
-#   1 kHz - 100 kHz  RBW 10 Hz , 9901 points (10 Hz apart): 10x more independent points per bin at 1-10 kHz than with
-#                    100 Hz, so the low decade scatters ~3x less; RBW = 1/100 of the start keeps the 0 Hz (LO) peak out.
-#   100 kHz - 10 MHz RBW 100 Hz, 99001 points (100 Hz apart), as before.
-# A change here makes a new background (the session notices that the ESA settings changed).
-# The single-sweep setting used until 2026-10-17:  [(1e3, 1e7, 100, 1e3)]  with ESA_POINTS = 100001
-ESA_SEGMENTS = [(1e3, 1e5, 10, 100, 9901),
+# --- measurement range from the detector's calibration (absolute_response_test.py response table) ---
+RANGE_FROM_CALIBRATION = True                    # False: ESA_SEGMENTS below exactly as written
+RANGE_START_HZ = 500                             # lowest frequency (the first ESA segment starts here)
+RANGE_STOP_CHOICES_HZ = (10e6, 30e6)             # stop = the smallest of these that reaches the highest frequency of the response
+                                                 # table (8 MHz -> 10 MHz, 29.7 MHz -> 30 MHz); at most the bias tee characterization
+RANGE_EXTRA_RBW_HZ = 1000                        # RBW of the segment added above the last ESA_SEGMENTS stop (VBW 10 x)
+
+# --- ESA: (start Hz, stop Hz, RBW Hz, VBW Hz, points); RMS detector, power average ---
+ESA_SEGMENTS = [(1e3, 1e5, 10, 100, 9901),       # RBW 10 Hz: keeps the 0 Hz (LO) peak out, low scatter at 1-10 kHz
                 (1e5, 1e7, 100, 1e3, 99001)]
-ESA_POINTS = 100001               # points of a segment that does not give its own (FSW maximum: 100001)
-ESA_AVERAGES = 20                 # sweeps averaged (trace scatter at most ~ 4.3 dB / sqrt(averages))
-ESA_REF_LEVEL_DBM = -10           # must stay above the TOTAL power at the input; lower = lower noise floor
-ESA_ATTEN_DB = 10                 # input attenuation (None = auto). Lower = lower noise floor, less protection.
-ESA_SWEEP_TYPE = 'AUTO'           # FSW: AUTO / FFT / SWE  (a classic SWE sweep with 100 Hz RBW over 10 MHz takes very long)
+ESA_POINTS = 100001                              # for segments without their own points (FSW maximum)
+ESA_AVERAGES = 20
+ESA_REF_LEVEL_DBM = -10                          # above the total input power; lower = lower noise floor
+ESA_ATTEN_DB = None                              # None = auto (lab rule: set the reference level instead)
+ESA_SWEEP_TYPE = 'AUTO'
 ESA_INPUT_OHM = 50.0
-ESA_TIMEOUT_MS = 1800000          # one averaged sweep must finish within this
-BINS_PER_DECADE = 50              # plot / *_binned.csv: average in logarithmic frequency bins (0 = every ESA point)
-ESA_AC_COUPLED_AT_EXIT = True     # leave the ESA AC-coupled (DC-safe) when the script ends
+ESA_TIMEOUT_MS = 1800000
+BINS_PER_DECADE = 50                             # log bins for the plot / _binned.csv
+ESA_AC_COUPLED_AT_EXIT = True
 DC_BLOCK_NAME = 'Thorlabs EF500 DC block'
 
-# --- splitter: power at this detector / power in the other arm (power meter / HighFinesse), from the same splitter ---
-# (RIN is normalized to the average power, so the split ratio does not matter - only shot noise differs between the arms)
-SPLIT_RATIO = 0.1285              # 2026-10-17: fit of 5 levels (0.1-0.92 mW at the detector arm), +-0.0001, offset-free.
-                                  # Only used for the power in the other arm (summary, plot title, h5: p_other_arm_w).
-                                  # None = not used. Measure it again whenever the splitter / fibres change.
+# --- splitter: power at this detector / power in the other arm (only for the printed power of the other arm) ---
+SPLIT_RATIO = 0.1285                             # 2026-10-17; measure again when the splitter or fibres change
 
-# --- HighFinesse comparison: a HighFinesse LWA RIN measurement at the same time, on the other arm of the splitter ---
-COMPARE_HIGHFINESSE = True       # True: every measurement has a HighFinesse RIN spectrum taken during the ESA sweep, either
-                                  # read from Python (HIGHFINESSE_SOURCE = 'python', automatic) or - 'file' - you start the
-                                  # HighFinesse before the sweep and save its RIN .txt + a screenshot afterwards, as "raw
-                                  # data" ("binned data" has only a max / min pair per point above ~60 kHz and is refused;
-                                  # the newest .txt and screenshot saved after the ESA start are used). Outputs:
-                                  #   <timestamp>_rin_highfinesse.txt (+ _highfinesse_screenshot.png for 'file')
-                                  #   <timestamp>_rin_highfinesse.pdf/.svg      HighFinesse RIN, same axes as _rin.pdf/.svg
-                                  #   <timestamp>_rin_vs_highfinesse.pdf/.svg   both + ESA - HighFinesse in the same bins
-                                  #   <timestamp>_rin_vs_highfinesse_<channel>.csv
-                                  # Compare again later (other HighFinesse file): rin_compare_highfinesse.py
-HIGHFINESSE_SOURCE = 'python'     # 'python': read from the running HighFinesse GUI while the ESA sweeps (HighFinesse_LWA/
-                                  #   lwa_utils.py), power-averaged as the ESA - nothing to save by hand, no correction.
-                                  #   HighFinesse GUI: Noise mode RIN, Digitizer Averaging OFF.
-                                  # 'file': the HighFinesse "raw data" export you save yourself (as before, corrected below)
-HF_AVERAGES = None                # python: captures per measurement; None = ESA_AVERAGES (the same number as the ESA)
-HF_WRITE_GUI_TXT = True           # python: also write <timestamp>_rin_highfinesse.txt in the GUI export layout
-                                  # (for rin_compare_highfinesse.py / your own plots; everything is in the h5 anyway)
-HF_SAVE_CAPTURES = True           # python: every single capture in the h5 (/highfinesse/captures_dB_Hz, float32)
-HF_DATASETS = ('noise', 'lineshape')  # python: datasets requested from the GUI ('lineshape' keeps its lineshape
-                                  # Autoeval active; dropped automatically if the GUI delivers none in RIN mode)
-HF_CAPTURE_TIMEOUT_S = 60         # python: one capture must arrive within this
-HIGHFINESSE_FOLDER = 'HighFinesse'   # 'file': where you save them: a folder name = a subfolder of the label folder
-                                     # (SAVE_FOLDER/<label>/HighFinesse, created as soon as the label is chosen, before
-                                     # anything is measured), or an absolute path = one folder for every label
-HIGHFINESSE_DB_AVERAGING_CORRECTION = True       # 'file' only (a Python power average needs none)
-# The HighFinesse averages its Av count = N spectra in dB, NOT in power, so its noise reads LOW (tested 2026-10-17 with
-# N = 1, 2, 5, 10, 20: exactly as predicted). Every exported FFT line is on average 2.51 dB low; after the linear mean
-# in the log bins used here the bias is 10 N log10(Gamma(1 + 1/N)) dB:
-#     N = 1: 0   2: -1.05   5: -1.86   10: -2.17   20: -2.33 dB
-# N is read from 'Av count' in each HighFinesse file (Averaging = 0 = one spectrum), so any setting on the HighFinesse
-# works; more averages (up to its maximum of 20) only reduce the scatter.
-# True: that amount is ADDED to the binned HighFinesse RIN before it is plotted as 'corrected' and compared with the ESA
-# (the console, the plot titles, the csv column highfinesse_db_averaging_correction_dB and the h5 say so). The
-# HighFinesse file and the faint 'every FFT line' curve stay as exported. False = compare as exported (old behaviour).
-# Narrow lines (steady tones) are not biased by dB averaging, so there the correction over-corrects.
+# --- HighFinesse on the other arm, captured from Python while the ESA sweeps (GUI: RIN mode, Averaging OFF) ---
+COMPARE_HIGHFINESSE = True
+HIGHFINESSE_SOURCE = 'python'                    # 'file': you save its export yourself (dB-averaged, corrected below)
+HF_AVERAGES = None                               # None = ESA_AVERAGES
+HF_WRITE_GUI_TXT = True
+HF_SAVE_CAPTURES = True
+HF_DATASETS = ('noise', 'lineshape')
+HF_CAPTURE_TIMEOUT_S = 60
+HIGHFINESSE_FOLDER = 'HighFinesse'               # 'file' only
+HIGHFINESSE_DB_AVERAGING_CORRECTION = True       # 'file' only: GUI averages in dB (-2.17 dB at 10, -2.33 dB at 20)
 
-# --- background (laser blocked): noise floor of detector + ESA and the dark offset ---
-BACKGROUND = 'measure'            # 'measure' = once per session; 'none'; or the path of an earlier *_rin_data.h5 (same ESA settings)
-MIN_ABOVE_BACKGROUND_DB = 3.0     # points closer to the background than this are dropped from the subtracted RIN
+# --- background (laser blocked) ---
+BACKGROUND = 'measure'                           # 'measure', 'none', or an earlier *_rin_data.h5
+MIN_ABOVE_BACKGROUND_DB = 3.0
 
-# --- Keithley 2450 (DC port), see 'Safety' ---
-KEITHLEY_VLIM_V = 20              # voltage limit of the 0 A source; must be above the highest detector voltage
-KEITHLEY_NPLC = 1                 # integration time per reading (power line cycles)
-KEITHLEY_NREAD = 10               # readings averaged before and after every ESA segment
-KEITHLEY_STORE_POWER_ON = False   # True: after a reset, store the high-Z voltmeter setup as the 2450's power-on state
-                                  # (*SAV 0, :SYST:POS SAV0) so a power cycle does not bring back the default state.
-                                  # Changes the instrument for every user - hence off by default.
-DC_PORT_SERIES_R_OHM = 0.0        # resistor in series with the Keithley HI line at the bias tee DC connector (100e3 recommended)
-INDUCTOR_MAX_A = 9e-3             # rating of the weakest bias tee inductor
-DC_DRIFT_WARN_FRAC = 0.01         # warn if the DC level changes by more than this during one segment
-MIN_SIGNAL_V = 5e-3               # abort if the DC level is less than this above the dark level (no light / not connected)
+# --- Keithley 2450 on the DC port ---
+KEITHLEY_VLIM_V = 20
+KEITHLEY_NPLC = 1
+KEITHLEY_NREAD = 10
+KEITHLEY_STORE_POWER_ON = False
+DC_PORT_SERIES_R_OHM = 0.0                       # series resistor at the DC port (100e3 makes a reset harmless)
+INDUCTOR_MAX_A = 9e-3                            # weakest bias tee inductor
+DC_DRIFT_WARN_FRAC = 0.01
+MIN_SIGNAL_V = 5e-3                              # abort below this above dark (no light)
 
 
 # =============================================================================
-def main():
-    cfg = rin.config_from_globals(globals())
-    rin.validate_config(cfg)
+def bias_tee_path(bias_tees, key):
+    """Characterization folder of BIAS_TEES[key]; error if it is not characterized."""
+    if key not in bias_tees:
+        raise ValueError('BIAS_TEE = %r is not in BIAS_TEES (%s)' % (key, ', '.join(bias_tees)))
+    path = bias_tees[key].get('cal') or ''
+    if not path or not os.path.isdir(path):
+        raise ValueError('Bias tee %s has no characterization folder (%r)' % (key, path))
+    return path
 
-    label = rin.bt.ask_label(cfg.SAVE_FOLDER, cfg.DEFAULT_SAVE_LABEL, title='RIN measurement')
-    label = rin.bt.safe_name(label) or 'unlabelled'
-    print('Label: %s\nSaving in: %s\nChannels: %s' % (label, os.path.join(cfg.SAVE_FOLDER, label),
-                                                      ', '.join(c['name'] for c in cfg.CHANNELS)))
-    rin.prepare_label_folder(cfg, label)  # label folder + its HighFinesse folder, before anything is measured
 
-    R = rin.RinSetup(cfg)
+def choose_setup(detectors, bias_tees, detector='ask', bias_tee='ask', title='RIN measurement'):
+    """One window: bias tee (first) and detector buttons; only what is 'ask' is asked. -> (detector key or None, bias
+    tee key). Bias tees without a characterization folder and detectors without a characterization are greyed out."""
+    ask_det, ask_tee = detector == 'ask', bias_tee == 'ask'
+    if not (ask_det or ask_tee):
+        return detector, bias_tee
+    tee_ok = {k: bool(v.get('cal')) and os.path.isdir(v['cal']) for k, v in bias_tees.items()}
+    det_ok = {k: bool(d.get('cal_HiZ')) and os.path.isfile(d['cal_HiZ']) for k, d in detectors.items()}
+    choice = {'det': None if ask_det else detector, 'tee': None if ask_tee else bias_tee, 'done': False}
     try:
-        R.prepare_dc_monitors()           # Keithley: reset only if it is not already a high-Z voltmeter
-        R.confirm_dc_block()              # ESA: DC coupling only after 'yes' (in this session)
+        import tkinter as tk
+        root = tk.Tk()
+        root.title(title)
+        root.attributes('-topmost', True)
+        bold = ('Segoe UI', 11, 'bold')
+        det_buttons = []
+        if ask_tee:
+            tk.Label(root, text='Bias tee in the chain', font=bold).pack(padx=16, pady=(12, 4))
+            row = tk.Frame(root)
+            row.pack(padx=16, pady=3)
+            var = tk.StringVar(value='')
+            info = tk.Label(root, text='choose the bias tee first' if ask_det else '', fg='gray')
+
+            def pick(k):
+                choice['tee'] = k
+                if not ask_det:
+                    choice['done'] = True
+                    root.destroy()
+                    return
+                info.config(text=os.path.basename(bias_tees[k]['cal']), fg='black')
+                for b, ok in det_buttons:
+                    b.config(state='normal' if ok else 'disabled')
+
+            for k, v in bias_tees.items():
+                tk.Radiobutton(row, text='%s\n%s' % (k, v.get('note', '') if tee_ok[k] else 'not characterized'),
+                               variable=var, value=k, indicatoron=0, width=22, pady=4,
+                               state='normal' if tee_ok[k] else 'disabled',
+                               command=lambda k=k: pick(k)).pack(side='left', padx=3)
+            info.pack(padx=16, pady=(2, 4))
+        if ask_det:
+            tk.Label(root, text='Detector on the bias tee + ESA chain', font=bold).pack(padx=16, pady=(12, 4))
+            for name, d in detectors.items():
+                rc = d.get('response_cal') or ''
+                text = '%s   (R = %g ohm%s)\n%s\nresponse: %s' % (
+                    name, d['output_ohm'], (', BW %s' % rin._hz(d['bandwidth_hz'])) if d.get('bandwidth_hz') else '',
+                    os.path.basename(d['cal_HiZ']) if det_ok[name] else 'characterization file not found',
+                    os.path.basename(rc) if rc and os.path.isfile(rc) else ('NOT FOUND: ' + rc if rc else 'not calibrated'))
+                b = tk.Button(root, text=text, width=70, justify='left',
+                              state='normal' if det_ok[name] and not ask_tee else 'disabled',
+                              command=lambda n=name: (choice.update(det=n, done=True), root.destroy()))
+                b.pack(padx=16, pady=3)
+                det_buttons.append((b, det_ok[name]))
+            b = tk.Button(root, text='None: settings and pop-ups as in CHANNELS', width=70,
+                          state='disabled' if ask_tee else 'normal',
+                          command=lambda: (choice.update(det=None, done=True), root.destroy()))
+            b.pack(padx=16, pady=3)
+            det_buttons.append((b, True))
+            if not ask_tee:
+                tk.Label(root, text='Bias tee: %s' % bias_tee, fg='gray').pack(padx=16, pady=(4, 12))
+            else:
+                tk.Label(root, text='').pack()
+        root.mainloop()
+    except Exception:                                    # no display / no tkinter: console
+        if ask_tee:
+            keys = [k for k in bias_tees if tee_ok[k]]
+            ans = rin.bt.prompt('Bias tee (%s): ' % ', '.join('%d = %s' % (i + 1, k) for i, k in enumerate(keys))).strip()
+            if not (ans.isdigit() and 0 < int(ans) <= len(keys)):
+                raise SystemExit('No bias tee chosen, aborted.')
+            choice['tee'] = keys[int(ans) - 1]
+        if ask_det:
+            names = [k for k in detectors if det_ok[k]] + ['None']
+            ans = rin.bt.prompt('Detector (%s): ' % ', '.join('%d = %s' % (i + 1, n) for i, n in enumerate(names))).strip()
+            if not (ans.isdigit() and 0 < int(ans) <= len(names)):
+                raise SystemExit('No detector chosen, aborted.')
+            choice['det'] = None if names[int(ans) - 1] == 'None' else names[int(ans) - 1]
+        choice['done'] = True
+    if not choice['done']:
+        raise SystemExit('Window closed, aborted.')
+    return choice['det'], choice['tee']
+
+
+def apply_detector(g, name, tee=None):
+    """The bias tee's characterization folder, and the detector's entries and calibration files -> the first
+    CHANNELS entry (a copy)."""
+    g = dict(g, DETECTOR=name)
+    if tee:
+        g.update(BIAS_TEE=tee, BIAS_TEE_CAL=bias_tee_path(g['BIAS_TEES'], tee))
+    chans = [dict(c) for c in g['CHANNELS']]
+    if not name:                                         # pop-ups as in CHANNELS; the chosen bias tee is preselected
+        for c in chans:
+            c['bias_tee_cal_preselect'] = g['BIAS_TEE_CAL']
+        g['CHANNELS'] = chans
+        return g
+    d = g['DETECTORS'][name]
+    chans[0].update(pd_model=d['pd_model'], pd_cal=d['cal_HiZ'], pd_cal_preselect=d['cal_HiZ'],
+                    pd_output_ohm=float(d['output_ohm']), pd_max_hiz_V=float(d['max_hiz_V']),
+                    transimpedance_V_A=d.get('tia_hiz_V_A'), responsivity_A_W=None, bias_tee_cal=g['BIAS_TEE_CAL'],
+                    bias_tee_cal_preselect=g['BIAS_TEE_CAL'], response_cal=d.get('response_cal') or '')
+    g['CHANNELS'] = chans
+    return g
+
+
+def main():
+    name, tee = choose_setup(DETECTORS, BIAS_TEES, DETECTOR, BIAS_TEE)
+    cfg = rin.config_from_globals(apply_detector(globals(), name, tee))
+    rin.validate_config(cfg)
+    rin.bt.VERBOSE = cfg.VERBOSE
+    c = cfg.CHANNELS[0]
+    print('Bias tee: %s (%s)' % (tee, cfg.BIAS_TEE_CAL) if name else 'Bias tee: pop-up (preselected %s)' % cfg.BIAS_TEE_CAL)
+    print('Detector [%s]: %s, output R %g ohm (ESA voltage x %.3f)'
+          % (c['name'], name or 'as in CHANNELS', c['pd_output_ohm'], (cfg.ESA_INPUT_OHM + c['pd_output_ohm']) / cfg.ESA_INPUT_OHM))
+
+    label = rin.bt.safe_name(rin.bt.ask_label(cfg.SAVE_FOLDER, cfg.DEFAULT_SAVE_LABEL, title='RIN measurement')) or 'unlabelled'
+    print('Label: %s   (saved in %s)' % (label, os.path.join(cfg.SAVE_FOLDER, label)))
+    rin.prepare_label_folder(cfg, label)
+
+    R = rin.RinSetup(cfg, range_from_calibration=cfg.RANGE_FROM_CALIBRATION)   # connects, prints the calibration files used
+                                                         # and the calibrated / NOT calibrated bands of the range
+    try:
+        R.prepare_dc_monitors()                          # Keithley: reset only if not a high-Z voltmeter
+        R.confirm_dc_block()                             # ESA: DC coupling only after 'yes'
+        for ch in R.channels:
+            try:
+                print('ESA [%s]: reference level %s dBm, attenuation %s dB%s'
+                      % (ch.name, ch.esa.instr.query('DISP:TRAC:Y:RLEV?').strip(), ch.esa.instr.query('INP:ATT?').strip(),
+                         ' (auto)' if cfg.ESA_ATTEN_DB is None else ''))
+            except Exception:
+                pass
         background = R.get_background()
         n = cfg.N_MEASUREMENTS
         while True:
-            for i in range(n):                # a series: no questions in between
+            for i in range(n):
                 if n > 1:
                     print('\n----- measurement %d of %d -----' % (i + 1, n))
                 rin.run_measurement(R, label, background)
                 if i + 1 < n:
                     time.sleep(cfg.PAUSE_BETWEEN_S)
             nxt = rin.ask_next(cfg, label, n)
-            if nxt is None:                   # q: session closed
+            if nxt is None:                              # q
                 break
-            if nxt == 'k':                    # quit, but the next start continues this session
+            if nxt == 'k':
                 R.keep_session = True
                 break
             if nxt == 'b':
                 background = R.measure_background()
             else:
                 if nxt[0] != label:
-                    rin.prepare_label_folder(cfg, nxt[0])   # new label: its folders before the next series starts
+                    rin.prepare_label_folder(cfg, nxt[0])
                 label, n = nxt
     except rin.NotConfirmed as e:
         print('\n%s' % e)
