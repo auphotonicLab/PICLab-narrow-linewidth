@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import numpy as np
 import time
 import matplotlib.pyplot as plt
-from Lab_control import AFG_Siglent, DC_KEITHLEY_2450, RTO1024, ESA_RS_FSV30
+from Lab_control import AFG_Siglent, DC_KEITHLEY_2450, RTO1024, ESA_RS_FSW50
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -65,7 +65,7 @@ if USE_SCOPE:
     ac_instr.instr.write('TRIGger:A:SOURce CHAN1')
     ac_instr.instr.write('TRIGger:A:MODE AUTO')
 else:
-    ac_instr = ESA_RS_FSV30(IP_address=ESA_IP)
+    ac_instr = ESA_RS_FSW50(IP_address=ESA_IP)       # ESA_IP = 192.168.1.7 is the FSW50
 
 # ---------------------------------------------------------------------------
 # Measurement helpers

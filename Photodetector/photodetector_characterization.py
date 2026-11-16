@@ -82,7 +82,7 @@ LIVE_PLOT       = True           # run in the VS Code terminal (python photodete
 LIVE_PLOT_INTERVAL = 1.0         # s between redraws (each costs ~0.05-0.1 s of measuring time)
 FIT_V_RANGE     = (0.01, 0.5)    # linear fit uses V_net between these fractions of the max V_net
 
-SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Photodetector' #r'C:\Users\shd-photonics-inp\Documents\Jeppe_Surrow\Photodetector'
+SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Characterization\Photodetector' #r'C:\Users\shd-photonics-inp\Documents\Jeppe_Surrow\Photodetector'
 
 
 run_record = {'prompts': []}     # everything recorded during the run that goes into the h5 file besides the sweep

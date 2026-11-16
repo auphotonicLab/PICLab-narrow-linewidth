@@ -49,7 +49,7 @@ import lwa_utils as lwa
 # =============================================================================
 # Settings
 # =============================================================================
-SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\HF Python control test\NKT 10mW EDFA 1090mA'
+SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Characterization\HighFinesse\HF Python control test\NKT 10mW EDFA 1090mA'
 DEFAULT_SAVE_LABEL = 'RIN Python n='          # pre-filled text in the label pop-up
 ASK_LABEL = True                 # False = use DEFAULT_SAVE_LABEL without pop-up
 

@@ -22,7 +22,7 @@ import bias_tee_model as btm
 # =============================================================================
 # Settings
 # =============================================================================
-_DATA = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee'
+_DATA = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Characterization\Bias_tee\Legacy'
 SCOPE_SUMMARY = _DATA + r'\bias_tee_no1_full_charac_inc_DC_fine_sweep\2026-10-27_12-53-50_stage2_summary.csv'   # '' = none
 ESA_SUMMARY = _DATA + r'\bias_tee_no_1_ESA_FSW_charac\2026-10-17_15-49-18_stage2_summary.csv'          # '' = none
 CIRCUIT = dict(btm.CIRCUIT)            # design values; change single entries here

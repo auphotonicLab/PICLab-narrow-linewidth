@@ -101,7 +101,7 @@ SSA_IP = '192.168.1.11'           # Siglent SSA3021X
 KEITHLEY_IP = '192.168.1.151'     # Keithley 2450
 
 # --- saving ---
-SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee\No1' #r'C:\Users\shd-photonics-inp\Documents\Jeppe_Surrow\Bias_tee'
+SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Characterization\Bias_tee\bias_tee_no_1' #r'C:\Users\shd-photonics-inp\Documents\Jeppe_Surrow\Bias_tee'
 DEFAULT_SAVE_LABEL = ''           # pre-filled text in the label pop-up
 SAVE_SCREENSHOTS = True           # receiver screenshots (PNG, also embedded in the h5)
 SCREENSHOT_FREQS_HZ = [1e3, 1e5, 1e7]   # take a screenshot at these tones (set [] for none)
@@ -162,7 +162,7 @@ ESA_ATTEN_DB = 10                 # FSW input attenuation - same as rin_measurem
 ESA_DETECTOR = 'RMS'              # FSW detector - same as rin_measurement.py
 ESA_DC_RAMP_STEP_V = 0.1          # DC-coupled ESA: DC offsets are changed in steps of this size (SDG 50 ohm convention)
 ESA_DC_RAMP_SETTLE_S = 0.05       # wait per ramp step
-SCOPE_REFERENCE_H5 = (r'C:\Users\Group Login\Documents\Jeppe_Surrow\Bias_tee\bias_tee_no1_full_charac_inc_DC_fine_sweep'
+SCOPE_REFERENCE_H5 = (r'C:\Users\Group Login\Documents\Jeppe_Surrow\Characterization\Bias_tee\Legacy\bias_tee_no1_full_charac_inc_DC_fine_sweep'
                       r'\2026-10-27_12-53-50_stage2_data.h5')   # ESA runs are compared with this scope run ('' = no comparison)
 
 # --- scope settings ('scope') ---

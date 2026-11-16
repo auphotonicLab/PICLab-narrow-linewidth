@@ -1730,7 +1730,129 @@ class ESA_RS_FSW50:  # R&S FSW50 (USB product ID 0x00CB); formerly misnamed ESA_
     def CloseConnection(self):
         self.instr.close()
 
-ESA_RS_FSV30 = ESA_RS_FSW50   # backward-compatible alias for old scripts
+
+class ESA_RS_FSV30:  # R&S FSV30 (10 Hz - 30 GHz), LAN 192.168.0.2 (subnet mask 255.255.0.0 set on the instrument 2026-11-06)
+    """Separate from ESA_RS_FSW50 (the old alias ESA_RS_FSV30 = ESA_RS_FSW50 is gone). Differences that matter:
+    at most 32001 sweep points per sweep (FSW50: 100001), own default IP. Same units as ESA_RS_FSW50 (MHz in the
+    spectrum parameters). No USB / phase-noise helpers."""
+    MAX_SWEEP_POINTS = 32001
+
+    def __init__(self,
+                 channel=20,
+                 GPIB_interface=-1,
+                 IP_address='192.168.0.2',
+                 spanFreq=1000,
+                 centerFreq=15000,
+                 videoBW=0.01,
+                 resolutionBW=1,
+                 dataPointsInSweep=32001,
+                 sweepCount=1):
+        self.channel = channel
+        rm = visa.ResourceManager()
+        if GPIB_interface > -1:                                 # GPIB_interface=0 to use GPIB instead of TCP/IP
+            resourceName = 'GPIB' + str(int(GPIB_interface)) + '::' + str(channel) + '::INSTR'
+        else:
+            resourceName = 'TCPIP0::' + IP_address + '::inst0::INSTR'
+        self.instr = rm.open_resource(resourceName)
+        self.instr.read_termination = '\n'
+        self.instr.write_termination = '\n'
+        self.instr.timeout = 10000
+        self.idn = self.instr.query('*IDN?').strip()
+
+        self.spanFreq = spanFreq
+        self.centerFreq = centerFreq
+        self.videoBW = videoBW
+        self.resolutionBW = resolutionBW
+        self.dataPointsInSweep = dataPointsInSweep
+        self.sweepCount = sweepCount   # number of sweeps used for the trace; with trace mode "Average" also the number averaged
+
+        self.instr.write('SYST:DISP:UPD ON')                    # show on the ESA display as well
+        self.instr.write('INIT:CONT OFF')                       # single sweep
+        self.instr.write('BAND:AUTO OFF')
+        self.instr.write('BAND:VID:AUTO OFF')
+
+    def SetSpectrumParameters(self, spanFreq=1000, centerFreq=15000, videoBW=0.01, resolutionBW=1,
+                              dataPointsInSweep=32001, sweepCount=1):
+        self.spanFreq = spanFreq
+        self.centerFreq = centerFreq
+        self.videoBW = videoBW
+        self.resolutionBW = resolutionBW
+        self.dataPointsInSweep = dataPointsInSweep
+        self.sweepCount = sweepCount
+
+    def SetSpectrum(self):
+        if int(self.dataPointsInSweep) > self.MAX_SWEEP_POINTS:
+            raise ValueError('FSV30: at most %d sweep points, got %d' % (self.MAX_SWEEP_POINTS, int(self.dataPointsInSweep)))
+        self.instr.clear()
+        self.instr.write('FREQ:CENT ' + str(self.centerFreq) + ' MHz')
+        self.instr.write('FREQ:SPAN ' + str(self.spanFreq) + ' MHz')
+        self.instr.write('BAND ' + str(self.resolutionBW) + ' MHz')
+        self.instr.write('BAND:VID ' + str(self.videoBW * 1000) + ' kHz')
+        self.instr.write('SWE:POIN ' + str(int(self.dataPointsInSweep)))
+        self.instr.write('SWE:COUN ' + str(int(self.sweepCount)))
+
+    def ReadSpectrum(self):
+        self.SetSpectrum()
+        self.instr.write('INIT')                                # start frequency sweep
+        self.instr.query('*OPC?')                               # wait until done
+        dataOut = np.array(self.instr.query_binary_values('FORM REAL,32;:TRAC? TRACE1'))
+        freqAxis = (10**6) * np.linspace(self.centerFreq - self.spanFreq / 2, self.centerFreq + self.spanFreq / 2, len(dataOut))
+        return np.array([freqAxis, dataOut])                    # frequency [Hz], level
+
+    def ReadDisplay(self, tracenumber=1):
+        self.tracenumber = tracenumber
+        dataOut = np.array(self.instr.query_binary_values(f'FORM REAL,32;:TRAC? TRACE{tracenumber}'))
+        freqAxis = np.array(self.instr.query_binary_values(f'FORM REAL,32;:TRAC:X? TRACE{tracenumber}'))
+        return np.array([freqAxis, dataOut])
+
+    def ReadPeakPower(self, Nread=5):
+        power = []
+        for x in range(Nread):                                  # several sweeps against "dead" read-outs
+            time.sleep(0.2)
+            self.SetSpectrum()
+            self.instr.write('INIT')
+            self.instr.query('*OPC?')
+            dataOut = np.array(self.instr.query_binary_values('FORM REAL,32;:TRAC? TRACE1'))
+            self.last_trace = dataOut
+            power.append(np.max(dataOut))
+        return float(np.max(power))
+
+    def SetCoupling(self, coupling='DC'):
+        # RF input coupling. WARNING: with DC coupling the input must be protected from DC voltage by you (DC block,
+        # see the FSV30 data sheet for the maximum DC voltage).
+        coupling = str(coupling).upper()
+        if coupling not in ('AC', 'DC'):
+            raise AttributeError("SetCoupling requires 'AC' or 'DC', got '%s'" % coupling)
+        self.instr.write('INP:COUP ' + coupling)
+
+    def GetCoupling(self):
+        return self.instr.query('INP:COUP?').strip().upper()
+
+    def ContDisplay(self):
+        self.instr.write('INIT:CONT ON')
+
+    def saveScreenshotToPC(self, local_path):
+        """PNG screenshot on the controlling PC (printed to a temporary file on the instrument, read back, deleted)."""
+        scope_tmp = 'C:\\R_S\\instr\\user\\screenshot_tmp.png'
+        old_timeout = self.instr.timeout
+        self.instr.timeout = 60000
+        try:
+            self.instr.write('HCOP:DEV:LANG PNG')
+            self.instr.write("MMEM:NAME '" + scope_tmp + "'")
+            self.instr.write('HCOP:IMM')
+            self.instr.query('*OPC?')
+            raw = self.instr.query_binary_values("MMEM:DATA? '" + scope_tmp + "'", datatype='B', container=bytes)
+        finally:
+            self.instr.timeout = old_timeout
+        try:
+            self.instr.write("MMEM:DEL:IMM '" + scope_tmp + "'")
+        except Exception:
+            pass
+        with open(local_path, 'wb') as f:
+            f.write(raw)
+
+    def CloseConnection(self):
+        self.instr.close()
 
 #%%
 

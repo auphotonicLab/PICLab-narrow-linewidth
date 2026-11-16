@@ -49,11 +49,13 @@ config_from_globals = bt.config_from_globals
 Q_E = 1.602176634e-19             # elementary charge (C)
 _trapz = getattr(np, 'trapezoid', None) or np.trapz
 
-CHANNEL_DEFAULTS = dict(name='PD1', esa='fsw', esa_ip='', keithley='2450', keithley_ip='', keithley_port='',
-                        keithley_baud=9600, pd_model='', wavelength_nm=None,
+CHANNEL_DEFAULTS = dict(name='PD1', esa='FSW50', esa_ip='', keithley='2450', keithley_ip='', keithley_port='',
+                        keithley_baud=None, pd_model='', wavelength_nm=None,     # '' / None: from ESA_ADDRESSES / KEITHLEY_ADDRESSES
                         responsivity_A_W=None, transimpedance_V_A=None, pd_output_ohm=50.0, pd_max_hiz_V=10.0,
                         dark_offset_V=0.0, ac_path_loss_db=0.0, noise_bw_factor=1.065, pd_cal='ask', bias_tee_cal='ask',
-                        pd_cal_preselect='', bias_tee_cal_preselect='', response_cal='')
+                        pd_cal_preselect='', bias_tee_cal_preselect='', response_cal='',
+                        response_cal_nm=1550.0,        # wavelength the response_cal / pd_cal were measured at
+                        responsivity_ratio=None)       # R(wavelength_nm) / R(wavelength of pd_cal) when they differ (None = unknown)
 
 
 class NotConfirmed(Exception):
@@ -85,8 +87,15 @@ def validate_config(cfg):
             raise ValueError("Channel %s: esa must be one of %s, got %r" % (full['name'], list(ESA_CLASSES), full['esa']))
         if full['keithley'] not in DC_METERS:
             raise ValueError("Channel %s: keithley must be one of %s, got %r" % (full['name'], list(DC_METERS), full['keithley']))
-        if not full['esa_ip'] or (full['keithley'] == '2450' and not full['keithley_ip']):
-            raise ValueError('Channel %s: set esa_ip and keithley_ip' % full['name'])
+        if not full['esa_ip']:                             # addresses: the channel's own, else the tables of rin_measurement.py
+            full['esa_ip'] = (getattr(cfg, 'ESA_ADDRESSES', None) or {}).get(full['esa'], '')
+        for key, val in ((getattr(cfg, 'KEITHLEY_ADDRESSES', None) or {}).get(full['keithley'], {})).items():
+            if full.get(key) in ('', None):
+                full[key] = val
+        if not full['esa_ip']:
+            raise ValueError('Channel %s: no address for ESA %s (ESA_ADDRESSES in rin_measurement.py)' % (full['name'], full['esa']))
+        if full['keithley'] == '2450' and not full['keithley_ip']:
+            raise ValueError('Channel %s: no address for Keithley 2450 (KEITHLEY_ADDRESSES in rin_measurement.py)' % full['name'])
         if bt.safe_name(full['name']) != full['name']:
             raise ValueError('Channel name %r must only contain letters, digits and . _ + -' % full['name'])
         chans.append(full)
@@ -96,8 +105,9 @@ def validate_config(cfg):
         if len(set(vals)) != len(vals):
             raise ValueError('Every channel needs its own %s, got %s' % (key, vals))
 
-    if not 101 <= cfg.ESA_POINTS <= 100001:
-        raise ValueError('ESA_POINTS must be 101 ... 100001 (FSW limit), got %r' % (cfg.ESA_POINTS,))
+    max_pts = max_sweep_points(cfg)                        # 100001 (FSW), 32001 (FSV): the lowest of the channels' ESAs
+    if not 101 <= cfg.ESA_POINTS:                          # more than max_pts: the segment is split below
+        raise ValueError('ESA_POINTS must be at least 101, got %r' % (cfg.ESA_POINTS,))
     segs = []
     for s in cfg.ESA_SEGMENTS:
         s = tuple(float(x) for x in s)
@@ -110,8 +120,17 @@ def validate_config(cfg):
         segs.append(s[:4] + (int(round(s[4])),))
     if not segs:
         raise ValueError('ESA_SEGMENTS is empty')
+    split = split_segments(segs, max_pts)
+    if split != segs:
+        print('NOTE: ESA_SEGMENTS split into sweeps of at most %d points (the limit of the ESAs in CHANNELS), same point '
+              'spacing: %d -> %d segments.' % (max_pts, len(segs), len(split)))
+        segs = split
     if cfg.N_MEASUREMENTS < 1:
         raise ValueError('N_MEASUREMENTS must be >= 1')
+    blk = getattr(cfg, 'SYNC_BLOCK_AVERAGES', 0)
+    if blk and (not isinstance(blk, int) or isinstance(blk, bool) or blk < 1 or cfg.ESA_AVERAGES % blk):
+        raise ValueError('SYNC_BLOCK_AVERAGES must be 0 / None or a whole number that divides ESA_AVERAGES (%d), got %r'
+                         % (cfg.ESA_AVERAGES, blk))
     for key in ('ASK_DC_BLOCK_EVERY_START', 'RESET_KEITHLEY_EVERY_START', 'BACKGROUND_EVERY_START', 'COMPARE_HIGHFINESSE',
                 'HIGHFINESSE_DB_AVERAGING_CORRECTION'):
         if not isinstance(getattr(cfg, key), bool):
@@ -119,8 +138,9 @@ def validate_config(cfg):
     for i, (f0, f1, rbw, vbw, npts) in enumerate(segs):
         if not (0 < f0 < f1 and rbw > 0 and vbw > 0):
             raise ValueError('ESA_SEGMENTS[%d] = %r: need 0 < start < stop and RBW, VBW > 0' % (i, segs[i]))
-        if not 101 <= npts <= 100001:
-            raise ValueError('ESA_SEGMENTS[%d]: points must be 101 ... 100001 (FSW limit), got %d' % (i, npts))
+        if not 101 <= npts <= max_pts:
+            raise ValueError('ESA_SEGMENTS[%d]: points must be 101 ... %d (the limit of the ESAs in CHANNELS: %s), got %d'
+                             % (i, max_pts, ', '.join('%s %d' % (c['name'], ESA_CLASSES[c['esa']].max_points) for c in chans), npts))
         if i and f0 < segs[i - 1][1]:
             raise ValueError('ESA_SEGMENTS must be sorted and must not overlap (segment %d starts below the stop of %d)' % (i, i - 1))
         if rbw > f0 / 10.0:
@@ -142,6 +162,16 @@ def validate_config(cfg):
     n_hf = getattr(cfg, 'HF_AVERAGES', None)
     if n_hf is not None and not (isinstance(n_hf, int) and n_hf >= 1):
         raise ValueError('HF_AVERAGES must be None (= as many as the ESA) or an integer >= 1, got %r' % (n_hf,))
+    pms = getattr(cfg, 'POWER_METERS', None) or []
+    for p in pms:
+        missing = [k for k in ('name', 'serial', 'wavelength_nm') if not p.get(k)]
+        unknown = set(p) - {'name', 'serial', 'wavelength_nm', 'n_read'}
+        if missing or unknown:
+            raise ValueError('POWER_METERS entries are dict(name=, serial=, wavelength_nm=[, n_read=]), got %r' % (p,))
+        if bt.safe_name(p['name']) != p['name']:
+            raise ValueError('Power meter name %r must only contain letters, digits and . _ + -' % p['name'])
+    if len({p['name'] for p in pms}) != len(pms) or len({p['serial'] for p in pms}) != len(pms):
+        raise ValueError('Every power meter needs its own name and serial, got %r' % (pms,))
 
     need = 1.2 * max(c['pd_max_hiz_V'] for c in chans) + 1.0
     if cfg.KEITHLEY_VLIM_V < need:
@@ -217,6 +247,7 @@ class _Esa:
     """What the RIN measurement needs from an ESA. Detector RMS + POWER averaging, so the trace is true mean power
     in the RBW filter and no log-averaging correction is needed."""
     kind, min_freq_hz, has_coupling = '', 0.0, False
+    max_points = 100001                                    # most sweep points per sweep (validate_config)
     queries = []
 
     def __init__(self, drv, timeout_ms):
@@ -311,6 +342,16 @@ class EsaFSW(_Esa):
             return None
 
 
+class EsaFSV(EsaFSW):
+    """R&S FSV30 (10 Hz - 30 GHz, pic.ESA_RS_FSV30): the FSW's SCPI, but at most 32001 sweep points per sweep. Not run on
+    a real detector chain yet: the first run prints the ESA's error queue after every setting (ESA [..] reports: ...)."""
+    kind, min_freq_hz, has_coupling = 'fsv', 10.0, True
+    max_points = 32001
+
+    def __init__(self, ip, timeout_ms):
+        _Esa.__init__(self, pic.ESA_RS_FSV30(IP_address=ip), timeout_ms)    # no reset, coupling untouched
+
+
 class EsaSSA(_Esa):
     """Siglent SSA3021X (starts at 9 kHz, no coupling command).  NOT TESTED on the instrument: the commands are from the
     SSA3000X programming guide; check the error messages printed at the first run."""
@@ -356,7 +397,13 @@ class EsaSSA(_Esa):
         return np.array([v for v in self.instr.query(':TRAC:DATA? 1').split(',') if v.strip() != ''], float)
 
 
-ESA_CLASSES = {'fsw': EsaFSW, 'ssa': EsaSSA}
+ESA_CLASSES = {'FSW50': EsaFSW, 'FSV30': EsaFSV, 'SSA3021X': EsaSSA}     # CHANNELS 'esa' (address: ESA_ADDRESSES)
+ESA_NAMES = dict(bt.RECEIVER_NAMES, fsv='FSV30 ESA')
+
+
+def max_sweep_points(cfg):
+    """Most points per sweep that every ESA of the channels can do (the segments are the same for all of them)."""
+    return min(ESA_CLASSES[c['esa']].max_points for c in cfg.CHANNELS)
 
 # SCPI that differs between the two Keithleys used as DC monitor (everything else is the same)
 DC_METERS = {
@@ -525,7 +572,7 @@ class DcMonitor:
         m = DC_METERS[self.model]
         self.queries, self.session_queries = m['queries'], m['session_queries']
         if self.model == '2401':
-            self.k = Keithley2401(spec.get('keithley_port', ''), spec.get('keithley_baud', 9600))   # *IDN? only
+            self.k = Keithley2401(spec.get('keithley_port', ''), spec.get('keithley_baud') or 9600)   # *IDN? only
             print('Keithley 2401 [%s] on %s, %d baud' % (self.name, self.k.resource, self.k.baud))
         else:
             with bt.quiet():                               # Lab_control prints 'is alive' + IDN
@@ -621,6 +668,79 @@ class DcMonitor:
 
     def snapshot(self):
         return _snapshot(self.instr, self.queries)
+
+
+# =============================================================================
+# Optical power meters (optional: POWER_METERS, e.g. the THG fibre output)
+# =============================================================================
+
+def _watts(w):
+    """1.83e-05 -> '18.3 uW'."""
+    if w is None or not np.isfinite(w):
+        return 'n/a'
+    for unit, scale in (('W', 1.0), ('mW', 1e-3), ('uW', 1e-6), ('nW', 1e-9)):
+        if abs(w) >= scale:
+            return '%.4g %s' % (w / scale, unit)
+    return '%.4g pW' % (w / 1e-12)
+
+
+class PowerMeter:
+    """Thorlabs power meter (TLPM driver, Lab_control.PM100USB) found by its serial number. Not part of a chain: it
+    monitors other light (e.g. the THG fibre output, for the pump depletion). Read like the Keithleys: before and after
+    every segment, n_read readings each (mean, std). A failed reading stores NaN and warns - it never stops a measurement."""
+
+    def __init__(self, spec):
+        self.name, self.serial = spec['name'], spec['serial']
+        self.wavelength_nm = float(spec['wavelength_nm'])
+        self.n_read = int(spec.get('n_read') or 20)
+        self.read_time_s = None
+        try:
+            self.pm = pic.PM100USB(lambda0=self.wavelength_nm, PM_name=self.serial)     # prints model + calibration date
+        except Exception as e:
+            raise RuntimeError('Power meter [%s] (serial %s) not found or not opened (%s: %s).\n'
+                               'Is it plugged in (USB), and is the Thorlabs power meter software CLOSED (it holds the '
+                               'device)? To measure without it: POWER_METERS = [].'
+                               % (self.name, self.serial, type(e).__name__, e)) from None
+        # The wavelength reads back as 200 nm (the sensor minimum) until the first measurement after it was set, then as
+        # set (2026-11-12, PM101U; the power matched 700 nm all along): set it again, take the settling readings, then
+        # check the read-back, so the stored wavelength is the one in use.
+        from ctypes import c_double, c_int16, byref, create_string_buffer
+        t = self.pm.PDinstr
+        t.setWavelength(c_double(self.wavelength_nm))
+        for _ in range(self.n_read):                                # the first readings after opening are off (23.6
+            self.pm.GetPower()                                      # instead of 20.7 uW): thrown away
+        w = c_double()
+        t.getWavelength(c_int16(0), byref(w))                       # 0 = TLPM_ATTR_SET_VAL
+        if abs(w.value - self.wavelength_nm) > 0.5:
+            self.pm.closeConnection()
+            raise RuntimeError('Power meter [%s]: wavelength %g nm set, but it reads back %g nm (outside the sensor range?)'
+                               % (self.name, self.wavelength_nm, w.value))
+        self.sensor = ''
+        try:
+            name, snr, msg = create_string_buffer(1024), create_string_buffer(1024), create_string_buffer(1024)
+            t.getSensorInfo(name, snr, msg, byref(c_int16()), byref(c_int16()), byref(c_int16()))
+            self.sensor = '%s %s' % (name.value.decode(), snr.value.decode())
+        except Exception:
+            pass
+        print('Power meter [%s]: serial %s, sensor %s, wavelength %g nm (read back), %d readings per value'
+              % (self.name, self.serial, self.sensor or '?', w.value, self.n_read))
+
+    def read(self):
+        """-> (mean W, std W, time) of n_read readings; NaN if the reading failed."""
+        t = datetime.now().isoformat(timespec='milliseconds')
+        t0 = time.time()
+        try:
+            vals = np.array([self.pm.GetPower() for _ in range(self.n_read)], float)
+        except Exception as e:
+            bt.warn('power meter [%s] reading failed (%s) - NaN stored, the RIN measurement goes on' % (self.name, e))
+            return float('nan'), float('nan'), t
+        if self.read_time_s is None:
+            self.read_time_s = time.time() - t0
+            bt.detail('  power meter [%s]: %d readings take %.2f s' % (self.name, self.n_read, self.read_time_s))
+        return float(np.mean(vals)), float(np.std(vals)), t
+
+    def close(self):
+        self.pm.closeConnection()
 
 
 # =============================================================================
@@ -847,8 +967,23 @@ def resolve_calibrations(cfg, spec, kept=None, warn_range=True):
         print('WARNING [%s]: the detector calibration is for %s, pd_model is %s - the V/mW depends on the fibre adapter, '
               'so the optical power is only right for the same adapter (RIN is not affected)' % (name, pd['pd_dut'], spec['pd_model']))
     wl = spec['wavelength_nm']
+    cal['wavelength_nm'] = wl
     if wl and np.isfinite(cal['pd_wavelength_nm']) and abs(wl - cal['pd_wavelength_nm']) > 1:
-        print('WARNING [%s]: the detector was characterized at %g nm, the laser is at %g nm' % (name, cal['pd_wavelength_nm'], wl))
+        # RIN = S_voc / V_dc^2 does not depend on V/W, the shot-noise line (I = V / TIA gain) and the linear voltage limit
+        # do not either. Only the optical power / optical noise PSD need the responsivity at the laser wavelength.
+        ratio = spec.get('responsivity_ratio')
+        if ratio:
+            cal['v_per_w'] = cal['v_per_w'] * float(ratio)
+            cal['pd_text'] += '\n                    at %g nm: x %.4g (responsivity_ratio) -> %.4g V/mW' % (
+                wl, float(ratio), cal['v_per_w'] / 1e3)
+            print('NOTE [%s]: the detector was characterized at %g nm, the laser is at %g nm: optical power from the '
+                  'characterization x responsivity_ratio %.4g (RIN is not affected).' % (name, cal['pd_wavelength_nm'], wl, float(ratio)))
+        else:
+            cal['v_per_w'] = np.nan
+            cal['pd_text'] += '\n                    at %g nm: responsivity unknown -> no optical power (RIN is right)' % wl
+            print('NOTE [%s]: the detector was characterized at %g nm, the laser is at %g nm and responsivity_ratio is not set: '
+                  'no optical power / optical noise PSD is given. RIN, the shot-noise line and the linear voltage limit '
+                  '(%.2f V) do not depend on it.' % (name, cal['pd_wavelength_nm'], wl, cal['v_linear_max']))
 
     folder = getattr(cfg, 'BIAS_TEE_CAL_FOLDER', '')
     newest_run = os.path.dirname(_newest(folder, os.path.join('*', '*_stage2_data.h5'))) or folder   # dialog opens there
@@ -872,6 +1007,14 @@ def resolve_calibrations(cfg, spec, kept=None, warn_range=True):
             os.path.basename(spec['response_cal']), er.min(), er.max(), _hz(fr.min()), _hz(fr.max()))
         cal['response_table'] = load_response_table(spec['response_cal'])
         cal.update(response_trust(cfg, cal['response_table'], cal['tee_f_range']))
+        rnm = spec.get('response_cal_nm')
+        if wl and rnm and abs(wl - rnm) > 1:               # measured with the 1550 nm modulator, used at another wavelength
+            cal['response_text'] += ('\n                    measured at %g nm, laser at %g nm: applied unchanged (valid for the '
+                                     'electronics-limited part; the photodiode\'s own response at this wavelength is NOT verified)'
+                                     % (rnm, wl))
+            print('NOTE [%s]: the detector response was measured at %g nm and is applied at %g nm unchanged: it holds for the '
+                  'amplifier / bias-tee-limited part of the response, not necessarily for the photodiode itself (diffusion tail of '
+                  'Si at long wavelengths, extended InGaAs near its cutoff).' % (name, rnm, wl))
         f_meas = [s[0] for s in getattr(cfg, 'ESA_SEGMENTS', ())] + [s[1] for s in getattr(cfg, 'ESA_SEGMENTS', ())] \
             + list(getattr(cfg, 'TONES_HZ', ()))
         for edge, held, bad in (('above', fr.max(), [f for f in f_meas if f > fr.max() * 1.0001]),
@@ -972,23 +1115,41 @@ def trust_text(name, cal, f_start, f_stop):
     return '\n'.join(lines)
 
 
-def segments_for_range(segs, f_start, f_stop, extra_rbw_hz):
+def split_segments(segs, max_points):
+    """ESA segments [(start, stop, rbw, vbw, points)] with more than max_points points split into equal sweeps with the same
+    point spacing (neighbours share their edge frequency, as the segments of the scripts do)."""
+    out = []
+    for f0, f1, rbw, vbw, n in segs:
+        if n <= max_points:
+            out.append((f0, f1, rbw, vbw, n))
+            continue
+        steps = n - 1
+        k = -(-steps // (max_points - 1))                  # number of sweeps (ceil)
+        step = (f1 - f0) / steps
+        edges = [int(round(i * steps / k)) for i in range(k + 1)]
+        for a, b in zip(edges[:-1], edges[1:]):
+            out.append((f0 + a * step, f1 if b == steps else f0 + b * step, rbw, vbw, b - a + 1))
+    return out
+
+
+def segments_for_range(segs, f_start, f_stop, extra_rbw_hz, max_points=100001):
     """ESA segments [(start, stop, rbw, vbw, points)] cut / extended to f_start ... f_stop, keeping the point spacing of the
-    segments that stay; above the last segment one more segment with RBW extra_rbw_hz (VBW 10 x, one point per RBW)."""
+    segments that stay; above the last segment one more segment with RBW extra_rbw_hz (VBW 10 x, one point per RBW).
+    max_points: most points per sweep of the ESAs used (max_sweep_points); longer segments are split (split_segments)."""
     segs = [tuple(s) for s in segs]
     segs = [s for s in segs if s[1] > f_start and s[0] < f_stop]
 
     def resized(s, a, b):
         step = (s[1] - s[0]) / (s[4] - 1)
-        return (a, b, s[2], s[3], int(min(100001, max(101, round((b - a) / step) + 1))))
+        return (a, b, s[2], s[3], int(max(101, round((b - a) / step) + 1)))
     if not segs:
         raise ValueError('ESA_SEGMENTS do not cover %s - %s: nothing to cut from' % (_hz(f_start), _hz(f_stop)))
     segs[0] = resized(segs[0], f_start, segs[0][1])
     segs[-1] = resized(segs[-1], segs[-1][0], min(segs[-1][1], f_stop))
     if f_stop > segs[-1][1] * 1.0001:
         a = segs[-1][1]
-        segs.append((a, f_stop, extra_rbw_hz, 10 * extra_rbw_hz, int(min(100001, round((f_stop - a) / extra_rbw_hz) + 1))))
-    return segs
+        segs.append((a, f_stop, extra_rbw_hz, 10 * extra_rbw_hz, int(round((f_stop - a) / extra_rbw_hz) + 1)))
+    return split_segments(segs, max_points)
 
 
 # =============================================================================
@@ -1086,11 +1247,14 @@ class RinSetup:
         self.last_h5 = None
         self.timing_shown = set()
         self.hf = None                                     # HighFinessePython (HIGHFINESSE_SOURCE = 'python')
+        self.power_meters = []                             # POWER_METERS (optional)
         kept = take_session(cfg)                           # before anything can fail: a failed start ends the session
         print('Connecting to instruments...')
         try:
             if hf_python_enabled(cfg):                     # first: a GUI that is not running stops the start at once
                 self.hf = HighFinessePython(cfg)
+            for spec in (getattr(cfg, 'POWER_METERS', None) or []):     # also early: a missing meter stops at once
+                self.power_meters.append(PowerMeter(spec))
             for spec in cfg.CHANNELS:
                 self.channels.append(Channel(cfg, spec))
         except BaseException:
@@ -1118,9 +1282,12 @@ class RinSetup:
         characterization. Several channels: the range every table reaches."""
         cfg = self.cfg
         tabs = [(ch, ch.cal['response_table']) for ch in self.channels if ch.cal.get('response_table') is not None]
-        if not tabs:
-            print('NOTE: RANGE_FROM_CALIBRATION: no detector response table - ESA_SEGMENTS as set in the script, and the '
-                  'detector response is NOT corrected.')
+        if not tabs:                                       # e.g. the VIGO: same start as the calibrated runs, stop as in the script
+            old = list(cfg.ESA_SEGMENTS)
+            cfg.ESA_SEGMENTS = segments_for_range(old, float(cfg.RANGE_START_HZ), float(old[-1][1]),
+                                                  float(cfg.RANGE_EXTRA_RBW_HZ), max_sweep_points(cfg))
+            print('NOTE: RANGE_FROM_CALIBRATION: no detector response table - the detector response is NOT corrected; '
+                  'range %s (RANGE_START_HZ) - %s (stop of ESA_SEGMENTS).' % (_hz(cfg.ESA_SEGMENTS[0][0]), _hz(cfg.ESA_SEGMENTS[-1][1])))
             return
         f_top = min(float(t['f'].max()) for _, t in tabs)
         tee_top = min(float(ch.cal['tee_f_range'][1]) for ch, _ in tabs)
@@ -1131,7 +1298,8 @@ class RinSetup:
             stop = below[-1] if below else tee_top
             print('NOTE: the bias tee characterization ends at %s: the measurement range stops there.' % _hz(tee_top))
         old = list(cfg.ESA_SEGMENTS)
-        cfg.ESA_SEGMENTS = segments_for_range(old, float(cfg.RANGE_START_HZ), stop, float(cfg.RANGE_EXTRA_RBW_HZ))
+        cfg.ESA_SEGMENTS = segments_for_range(old, float(cfg.RANGE_START_HZ), stop, float(cfg.RANGE_EXTRA_RBW_HZ),
+                                              max_sweep_points(cfg))
         print('\nMeasurement range from the detector calibration (highest response table frequency %s): %s - %s'
               % (_hz(f_top), _hz(cfg.ESA_SEGMENTS[0][0]), _hz(cfg.ESA_SEGMENTS[-1][1])))
         for i, (f0, f1, rbw, vbw, npts) in enumerate(cfg.ESA_SEGMENTS):
@@ -1201,9 +1369,10 @@ class RinSetup:
 
     def wiring_text(self, ch):
         cfg = self.cfg
-        return ('  PD %s output  ->  bias tee AC+DC input\n' % (ch.spec['pd_model'] or ch.name) +
-                '  bias tee AC output  ->  %s  ->  %s RF input\n' % (cfg.DC_BLOCK_NAME, bt.RECEIVER_NAMES[ch.esa.kind]) +
-                '  bias tee DC output  ->  Keithley 2450 HI / LO  (0 A source, high-Z)\n' +
+        tee = os.path.basename(str(ch.cal.get('bias_tee_source') or '').rstrip('\\/')) or 'no characterization'
+        return ('  PD %s output  ->  bias tee AC+DC input  [calibration of: %s]\n' % (ch.spec['pd_model'] or ch.name, tee) +
+                '  bias tee AC output  ->  %s  ->  %s RF input\n' % (cfg.DC_BLOCK_NAME, ESA_NAMES[ch.esa.kind]) +
+                '  bias tee DC output  ->  Keithley %s HI / LO  (0 A source, high-Z)\n' % ch.dc.model +
                 ('  (series resistor in the DC line: %g ohm, at the bias tee connector)\n' % cfg.DC_PORT_SERIES_R_OHM
                  if cfg.DC_PORT_SERIES_R_OHM > 0 else ''))
 
@@ -1237,17 +1406,27 @@ class RinSetup:
         cfg = self.cfg
         if not self.dc_block_confirmed:
             raise RuntimeError('DC block not confirmed - refusing to measure')
-        out = {'what': what, 't_start': datetime.now().isoformat(), 'channels': {ch.name: [] for ch in self.channels}}
+        out = {'what': what, 't_start': datetime.now().isoformat(), 'channels': {ch.name: [] for ch in self.channels},
+               'power_meters': {pm.name: [] for pm in self.power_meters}}
         plan = {ch.name: {s[0]: s for s in ch.segments(cfg)} for ch in self.channels}
+        # Several channels with SYNC_BLOCK_AVERAGES = k: the ESAs sweep in LOCKSTEP - every ESA does k sweeps (one INIT), all
+        # wait for the slowest, then the next block starts for all. ESA_AVERAGES / k blocks per segment, power-averaged here
+        # (equal blocks = the mean of all ESA_AVERAGES sweeps). Without it (0 / None) every ESA runs all its averages alone and
+        # only the segment boundary waits for the slowest one.
+        block = int(getattr(cfg, 'SYNC_BLOCK_AVERAGES', 0) or 0)
+        lock = block > 0 and len(self.channels) > 1
+        n_blocks = cfg.ESA_AVERAGES // block if lock else 1
+        navg_esa = block if lock else cfg.ESA_AVERAGES                 # SWE:COUN of one INIT
         with ThreadPoolExecutor(max_workers=len(self.channels)) as pool:
             for i in range(len(cfg.ESA_SEGMENTS)):
                 active = [ch for ch in self.channels if i in plan[ch.name]]
                 segs = {}
                 for ch in active:
                     _, f0, f1, rbw, vbw, npts = plan[ch.name][i]
-                    rb = ch.esa.configure(f0, f1, rbw, vbw, npts, cfg.ESA_AVERAGES)
+                    rb = ch.esa.configure(f0, f1, rbw, vbw, npts, navg_esa)
                     segs[ch.name] = dict(rb, index=i, rbw_set_hz=rbw, vbw_set_hz=vbw, points_set=npts,
-                                         averages=cfg.ESA_AVERAGES,
+                                         averages=cfg.ESA_AVERAGES, sync_block_averages=block if lock else 0,
+                                         sync_blocks=n_blocks,
                                          settings=ch.esa.snapshot(), errors=ch.esa.errors())
                     for e in segs[ch.name]['errors']:
                         bt.warn('ESA [%s] reports: %s' % (ch.name, e))
@@ -1261,13 +1440,41 @@ class RinSetup:
                                     'wider RBW.' % (ch.name, cfg.ESA_TIMEOUT_MS / 1e3))
                 for ch in active:
                     segs[ch.name]['v_before'], segs[ch.name]['v_before_std'] = ch.dc.read()
-                t0 = time.time()
-                futures = {ch.name: pool.submit(ch.esa.acquire) for ch in active}       # all ESAs sweep at the same time
-                traces = {name: fut.result() for name, fut in futures.items()}
-                dur = time.time() - t0
+                pm_before = {pm.name: pm.read() for pm in self.power_meters}
+                def timed(ch):
+                    t0 = time.time()
+                    return ch.esa.acquire(), time.time() - t0
+                if lock:
+                    parts = {ch.name: [] for ch in active}
+                    busy = {ch.name: 0.0 for ch in active}
+                    t_seg = time.time()
+                    for _ in range(n_blocks):
+                        futures = {ch.name: pool.submit(timed, ch) for ch in active}    # all ESAs start the block together
+                        for name, fut in futures.items():                               # and the next block waits for the slowest
+                            tr, d = fut.result()
+                            parts[name].append(tr)
+                            busy[name] += d
+                    wall = time.time() - t_seg
+                    dcs = {ch.name: pool.submit(ch.dc.read) for ch in active}           # all Keithleys at once
+                    pm_after = {pm.name: pm.read() for pm in self.power_meters}         # while the Keithleys read
+                    done = {}
+                    for ch in active:
+                        p = np.asarray(parts[ch.name], float)
+                        done[ch.name] = (10 * np.log10(np.mean(10 ** (p / 10.0), axis=0)), wall, dcs[ch.name].result(),
+                                         busy[ch.name])
+                else:
+                    def sweep(ch):                               # one ESA sweep, then its Keithley: right after ITS sweep ended,
+                        trace, dur = timed(ch)                   # not after the slowest ESA (the ESAs differ in sweep time)
+                        return trace, dur, ch.dc.read(), dur
+                    futures = {ch.name: pool.submit(sweep, ch) for ch in active}        # all ESAs sweep at the same time
+                    done = {name: fut.result() for name, fut in futures.items()}
+                    pm_after = {pm.name: pm.read() for pm in self.power_meters}
+                traces = {name: d[0] for name, d in done.items()}
                 for ch in active:
                     s = segs[ch.name]
-                    s['v_after'], s['v_after_std'] = ch.dc.read()
+                    dur = done[ch.name][1]
+                    s['busy_s'] = done[ch.name][3]
+                    s['v_after'], s['v_after_std'] = done[ch.name][2]
                     s['v_dc'] = 0.5 * (s['v_before'] + s['v_after'])
                     s['dbm'] = traces[ch.name]
                     s['f'] = np.linspace(s['start_hz'], s['stop_hz'], len(s['dbm']))
@@ -1280,10 +1487,18 @@ class RinSetup:
                         flags += '  <-- ESA OVERLOAD (status %d): raise ESA_REF_LEVEL_DBM / ESA_ATTEN_DB' % s['overload']
                     if what == 'laser' and abs(drift) > cfg.DC_DRIFT_WARN_FRAC * abs(s['v_dc']):
                         flags += '  <-- DC level drifted during the sweep'
+                    if lock and dur > 0:
+                        flags += '   (ESA busy %.0f %% of the segment: %s)' % (
+                            100 * s['busy_s'] / dur, 'sets the pace' if s['busy_s'] >= 0.9 * dur else 'waits for the slower ESA')
                     print('  [%s] %-10s %8s - %-8s median %7.1f dBm/Hz   Vdc %.4f V   %4.1f s%s'
                           % (ch.name, what, _hz(s['start_hz']), _hz(s['stop_hz']),
                              float(np.median(s['dbm'])) - 10 * np.log10(enbw), s['v_dc'], dur, flags))
                     out['channels'][ch.name].append(s)
+                for pm in self.power_meters:
+                    (b, b_sd, tb), (a, a_sd, ta) = pm_before[pm.name], pm_after[pm.name]
+                    out['power_meters'][pm.name].append(dict(index=i, before_W=b, before_std_W=b_sd, t_before=tb,
+                                                             after_W=a, after_std_W=a_sd, t_after=ta))
+                    print('  [%s] %-10s power meter  before %s  after %s' % (pm.name, what, _watts(b), _watts(a)))
         out['t_end'] = datetime.now().isoformat()
         bt.sweep_done()
         return out
@@ -1353,6 +1568,11 @@ class RinSetup:
                     fn()
                 except Exception as e:                     # keep cleaning up
                     print('cleanup warning:', e)
+        for pm in self.power_meters:
+            try:
+                pm.close()
+            except Exception as e:
+                print('cleanup warning:', e)
         self.tee.close()
 
 
@@ -1447,9 +1667,12 @@ def compute_rin(cfg, spec, cal, laser, background=None):
 
     v = c['v_dc'] - v_dark                                  # Hi-Z voltage caused by the light, per point
     v_mean = float(np.mean([vfix(s['v_dc']) for s in laser])) - v_dark
-    if v_mean < cfg.MIN_SIGNAL_V:
+    if abs(v_mean) < cfg.MIN_SIGNAL_V:
         raise RuntimeError('Channel %s: DC signal is only %.4f V above the dark level (%.4f V) - no light on the detector, '
                            'or the Keithley is not connected to the bias tee DC port?' % (spec['name'], v_mean, v_dark))
+    if v_mean < 0:                                         # RIN = S / V^2 does not care about the sign, but say so
+        print('NOTE [%s]: the DC level with light (%.4f V) is BELOW the dark level (%.4f V): a detector with a negative-going '
+              'output - or the background was taken with light on the detector.' % (spec['name'], v_mean + v_dark, v_dark))
     gain = 10 ** (c['loss_db'] / 10.0) * to_voc2
     voc_raw = c['psd'] * gain                              # V^2/Hz, as measured
     voc_bg = c['bg_psd'] * gain
@@ -1458,13 +1681,13 @@ def compute_rin(cfg, spec, cal, laser, background=None):
     voc = np.where(have_bg, np.where(above, voc_raw - voc_bg, np.nan), voc_raw)
 
     rin_raw, rin, floor = voc_raw / v ** 2, voc / v ** 2, voc_bg / v ** 2
-    i_pd = v_mean / float(G) if G else np.nan
+    i_pd = abs(v_mean) / float(G) if G else np.nan
     res = {'f': c['f'], 'rbw': c['rbw'], 'esa_dbm': c['esa_dbm'], 'bg_dbm': c['bg_dbm'], 'loss_db': c['loss_db'],
            'v_dc': c['v_dc'], 'psd_dbm_hz': _db(c['psd'] * 1e3), 'bg_psd_dbm_hz': _db(c['bg_psd'] * 1e3),
            'opt_psd_w2_hz': voc / k ** 2, 'opt_psd_raw_w2_hz': voc_raw / k ** 2,
            'rin_raw_db': _db(rin_raw), 'rin_db': _db(rin), 'floor_db': _db(floor),
-           'v_dc_mean': v_mean + v_dark, 'v_dark': v_dark, 'v_signal': v_mean, 'p_avg_w': v_mean / k, 'i_pd_a': i_pd,
-           'p_other_arm_w': v_mean / k / cfg.SPLIT_RATIO if getattr(cfg, 'SPLIT_RATIO', None) else np.nan,
+           'v_dc_mean': v_mean + v_dark, 'v_dark': v_dark, 'v_signal': v_mean, 'p_avg_w': abs(v_mean) / k, 'i_pd_a': i_pd,
+           'p_other_arm_w': abs(v_mean) / k / cfg.SPLIT_RATIO if getattr(cfg, 'SPLIT_RATIO', None) else np.nan,
            'rin_shot_db': float(_db(2 * Q_E / i_pd)) if G else np.nan,
            'rin_rms_raw': float(np.sqrt(_trapz(rin_raw, c['f']))),
            'rin_rms': float(np.sqrt(_trapz(np.nan_to_num(rin, nan=0.0), c['f']))),
@@ -1495,12 +1718,12 @@ def rin_at(res, freq, key='rin_db'):
 
 
 def print_summary(cfg, name, spec, res):
-    sat = '  <-- CLOSE TO SATURATION' if res['v_dc_mean'] > 0.9 * spec['pd_max_hiz_V'] else ''
-    if not sat and res['v_dc_mean'] > res['v_linear_max']:
+    sat = '  <-- CLOSE TO SATURATION' if abs(res['v_dc_mean']) > 0.9 * spec['pd_max_hiz_V'] else ''
+    if not sat and abs(res['v_dc_mean']) > res['v_linear_max']:
         sat = '  <-- above %.2f V, where the detector characterization showed it linear' % res['v_linear_max']
     shot = ('   shot-noise RIN %.1f dBc/Hz' % res['rin_shot_db']) if np.isfinite(res['rin_shot_db']) else ''
-    print('\n[%s] Vdc %.4f V (dark %.4f V) -> %.4g mW on the detector%s%s'
-          % (name, res['v_dc_mean'], res['v_dark'], 1e3 * res['p_avg_w'], shot, sat))
+    power = ('%.4g mW on the detector' % (1e3 * res['p_avg_w'])) if np.isfinite(res['p_avg_w']) else 'optical power not known'
+    print('\n[%s] Vdc %.4f V (dark %.4f V) -> %s%s%s' % (name, res['v_dc_mean'], res['v_dark'], power, shot, sat))
     if np.isfinite(res.get('p_other_arm_w', np.nan)):
         bt.detail('[%s] other arm of the splitter (SPLIT_RATIO = %.4g): %.4g mW' % (name, cfg.SPLIT_RATIO, 1e3 * res['p_other_arm_w']))
     decades = [f for f in 10.0 ** np.arange(0, 12) if res['f'][0] <= f <= res['f'][-1]]
@@ -2222,8 +2445,10 @@ def make_rin_report(cfg, label, stamp, results, base_path, show=False, lims=None
             power = ('P = %.3g mW,  ' % (1e3 * res['p_avg_w'])) if np.isfinite(res['p_avg_w']) else ''
             if np.isfinite(res.get('p_other_arm_w', np.nan)):
                 power += 'other arm %.3g mW (split %.4g),  ' % (1e3 * res['p_other_arm_w'], res['p_avg_w'] / res['p_other_arm_w'])
-            info.append('%s:  Vdc = %.3f V,  %s%.3g %% rms (%s - %s)'
-                        % (name, res['v_dc_mean'], power, 100 * res['rin_rms'], _hz(res['f'][0]), _hz(res['f'][-1])))
+            wl = next((c['wavelength_nm'] for c in cfg.CHANNELS if c['name'] == name and c.get('wavelength_nm')), None)
+            info.append('%s:  %sVdc = %.3f V,  %s%.3g %% rms (%s - %s)'
+                        % (name, ('%g nm,  ' % wl) if wl else '', res['v_dc_mean'], power, 100 * res['rin_rms'],
+                           _hz(res['f'][0]), _hz(res['f'][-1])))
         binning = ('%d bins per decade' % cfg.BINS_PER_DECADE) if cfg.BINS_PER_DECADE else 'every ESA point'
         ax1.set_ylabel('RIN (dBc/Hz), single-sided\n(%s)' % binning)
         ax1.set_title('RIN   %s   %s\n%s' % (label, stamp, '\n'.join(info)), loc='left', color=bt.INK, fontsize=10)
@@ -2258,6 +2483,46 @@ def _write_segments(group, segs, with_settings=True):
                 sg.attrs[cmd] = reply
 
 
+PM_COLUMNS = ('index', 'before_W', 'before_std_W', 'after_W', 'after_std_W', 't_before', 't_after')
+
+
+def power_meter_summary(recs, dark_recs=None):
+    """Readings of one power meter over a run (before + after every segment) -> mean / min / max (W) and the dark level
+    (mean of the readings with the laser blocked, if the background was measured in this session)."""
+    vals = np.array([r[k] for r in recs for k in ('before_W', 'after_W')], float)
+    vals = vals[np.isfinite(vals)]
+    dark = np.array([r[k] for r in (dark_recs or []) for k in ('before_W', 'after_W')], float)
+    dark = dark[np.isfinite(dark)]
+    return dict(mean_W=float(vals.mean()) if vals.size else float('nan'),
+                min_W=float(vals.min()) if vals.size else float('nan'),
+                max_W=float(vals.max()) if vals.size else float('nan'),
+                n_values=int(vals.size), dark_W=float(dark.mean()) if dark.size else float('nan'))
+
+
+def _write_power_meters(hf, R, laser, background):
+    """/power_meters/<name>: laser/ (and background/) = one row per segment (PM_COLUMNS), attrs serial, wavelength, summary."""
+    ckw = dict(compression='gzip', compression_opts=6, shuffle=True)
+    pg = hf.create_group('power_meters')
+    for pm in R.power_meters:
+        g = pg.create_group(pm.name)
+        g.attrs.update(serial=pm.serial, sensor=pm.sensor, wavelength_nm=pm.wavelength_nm, n_read=pm.n_read, unit='W',
+                       note='mean (and std) of n_read readings right before and right after every ESA segment, like the '
+                            'Keithley DC readings; background = laser blocked (dark level of the meter)')
+        dark = ((background or {}).get('power_meters') or {}).get(pm.name)
+        for key, val in power_meter_summary(laser['power_meters'][pm.name], dark).items():
+            g.attrs[key] = val
+        for what, recs in (('laser', laser['power_meters'][pm.name]), ('background', dark)):
+            if not recs:
+                continue
+            sg = g.create_group(what)
+            for col in PM_COLUMNS:
+                data = [r[col] for r in recs]
+                if col.startswith('t_'):
+                    sg.create_dataset(col, data=data, dtype=h5py.string_dtype('utf-8'))
+                else:
+                    sg.create_dataset(col, data=np.asarray(data, float if col != 'index' else int), **ckw)
+
+
 def write_sources(group, paths):
     """The exact source files (read back with bt.extract_script), with their sha256."""
     for path in paths:
@@ -2288,6 +2553,8 @@ def write_rin_h5(path, cfg, R, label, laser, background, results, log_idx, promp
                                    source 'python': rin_dB_Hz = power average of the captures, captures_dB_Hz (every
                                    capture), capture_t_start_unix_s, n_captures; correction 0.
                                    source 'file': rin_dB_Hz as exported, the file and screenshot bytes
+    /power_meters/<name>           (POWER_METERS) laser/ and background/: index, before_W, after_W (+ _std_W, t_before,
+                                   t_after) per segment; attrs serial, wavelength_nm, mean_W, min_W, max_W, dark_W
     """
     ckw = dict(compression='gzip', compression_opts=6, shuffle=True)
     with h5py.File(path, 'w') as hf:
@@ -2306,7 +2573,8 @@ def write_rin_h5(path, cfg, R, label, laser, background, results, log_idx, promp
         cg.attrs['config_json'] = json.dumps(vars(cfg), default=str, indent=1, sort_keys=True)
         hf.create_group('analysis').attrs['formulas'] = compute_rin.__doc__
         bt._write_provenance(hf)
-        sources = [os.path.join(bt._here, name) for name in ('rin_measurement.py', 'rin_utils.py')]
+        sources = [os.path.join(bt._here, name)
+                   for name in ('rin_measurement.py', 'rin_utils.py') + tuple(getattr(cfg, 'EXTRA_SOURCE_FILES', ()))]
         if R.hf is not None:
             sources.append(R.hf.source_file)                # HighFinesse_LWA/lwa_utils.py
         write_sources(hf['script'], sources)
@@ -2343,6 +2611,8 @@ def write_rin_h5(path, cfg, R, label, laser, background, results, log_idx, promp
                 _write_segments(g.create_group('background'), background['channels'][ch.name])
         if hfm:
             _write_highfinesse(hf.create_group('highfinesse'), cfg, hfm, cmp)
+        if R.power_meters and laser.get('power_meters'):
+            _write_power_meters(hf, R, laser, background)
     bt.detail('  HDF5 saved: %s' % path)
 
 
@@ -2405,6 +2675,11 @@ def run_measurement(R, label, background):
         bg = background['channels'].get(ch.name) if background else None
         results[ch.name] = compute_rin(cfg, ch.spec, ch.cal, laser['channels'][ch.name], bg)
         print_summary(cfg, ch.name, ch.spec, results[ch.name])
+    for pm in R.power_meters:
+        s = power_meter_summary(laser['power_meters'][pm.name], ((background or {}).get('power_meters') or {}).get(pm.name))
+        print('\nPower meter [%s] (%g nm): mean %s, %s - %s over the run (%d values)%s'
+              % (pm.name, pm.wavelength_nm, _watts(s['mean_W']), _watts(s['min_W']), _watts(s['max_W']), s['n_values'],
+                 ('; laser blocked: %s' % _watts(s['dark_W'])) if np.isfinite(s['dark_W']) else ''))
     if hfm:
         cmp = {name: compare_highfinesse(cfg, res, hfm) for name, res in results.items()}
         for name, c in cmp.items():

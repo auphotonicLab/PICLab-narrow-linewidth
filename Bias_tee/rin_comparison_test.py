@@ -131,7 +131,7 @@ pic = rin.pic
 # Settings (everything not set here - CHANNELS, calibration folders, Keithley, ESA attenuation, HighFinesse
 # dB-averaging correction ... - is taken from rin_measurement.py)
 # =============================================================================
-SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\AM_response'
+SAVE_FOLDER = r'C:\Users\Group Login\Documents\Jeppe_Surrow\Characterization\Detector_AM_response'
 DEFAULT_SAVE_LABEL = 'NKT_10mW_EDFA1090mA_ESA_Keithley_bias_tee_HP11982A_Scope_PDA05CF2_HF_Python'
 SHOW_PLOTS = True
 
@@ -199,9 +199,9 @@ AFG_LOAD = 50                     # SDG load setting (50 or 'HZ'): must match th
 DRIVE_VPP = 0.02                  # [V] peak-to-peak at the modulator
 
 # --- DC monitor of the ESA chain (Keithley on the bias tee DC port) ---
-KEITHLEY = '2450'                 # '2450' = the LAN 2450 of rin_measurement.py (keithley_ip), '2401' = RS-232 (below)
-KEITHLEY_2401_PORT = ''           # e.g. 'COM3'; '' = ask (lists the serial ports)
-KEITHLEY_2401_BAUD = 9600         # as set on the 2401 (MENU -> COMMUNICATION -> RS-232); the others are tried as well
+KEITHLEY = '2450'                 # '2450' (LAN) or '2401' (RS-232); addresses: KEITHLEY_ADDRESSES in rin_measurement.py
+KEITHLEY_2401_PORT = ''           # '' = KEITHLEY_ADDRESSES; e.g. 'COM3' overrides it
+KEITHLEY_2401_BAUD = None         # None = KEITHLEY_ADDRESSES (as set on the 2401: MENU -> COMMUNICATION -> RS-232)
 
 # --- modulator bias: SPD3303X (as Eye_diagram_lab.py) ---
 SET_AM_BIAS = True                # False: you set the bias yourself (asked at the start)

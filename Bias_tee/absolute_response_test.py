@@ -17,7 +17,9 @@ without V_pi, the drive voltage, the modulator's frequency response or another d
 
 Steps (each asks before re-cabling):
     1. generator check   SDG -> EF500 -> ESA at every tone: drive amplitude and the SDG's own harmonics. Its H3 is
-                         turned into an uncertainty per tone (it adds to the optical H3)
+                         turned into an uncertainty per tone (it adds to the optical H3). REUSE_GENERATOR_CHECK = True
+                         reuses the one of the earlier run in GENERATOR_CHECK_FROM (_absolute.h5), without the cable swap
+                         (default False: measured in every run)
     2. bias sweep        modulator characterization, SDG off: visibility, V_pi (DC), coarse quadrature
     3. per tone          H2 null (exact quadrature), then H1, H2, H3 at the hard drive
                          first tone also: 10 dB more ESA attenuation (ESA distortion) and the small drive (linearity)
@@ -28,7 +30,7 @@ Tones are multiples of 100 Hz: the Keithley (1 PLC = 20 ms) then averages whole 
 Below SCALE_BELOW_HZ the neighbouring harmonics are less than 6 kHz apart, so the ESA span, RBW, tone window and noise
 window shrink in proportion (RBW not below MIN_RBW_HZ): a 100 Hz tone is measured in a ~33 Hz span with a 1 Hz RBW.
 The bias tee loss is taken at the detector's DC level (TEE_LOSS_AT_DC_LEVEL; it depends on the level below ~1 kHz).
-Output (AM_response/<label>/): _response.csv (the table for DETECTORS[...]['response_cal']), _absolute.h5, _plot.png,
+Output (Characterization/Detector_AM_response/<label>/): _response.csv (the table for DETECTORS[...]['response_cal']), _absolute.h5, _plot.png,
 _log.txt. Run with  py -3 absolute_response_test.py
 """
 
@@ -79,9 +81,16 @@ TEE_LOSS_AT_DC_LEVEL = True        # bias tee loss at the detector's DC level, n
 # polled CH2; its CH2 query received the reply to the characterization's C1:OUTP? query). Run it afterwards. ---
 AFG_CH = 1                         # SDG6022X channel driving the modulator
 KEITHLEY = '2450'                  # DC monitor on the bias tee DC port: '2401' (RS-232) or '2450' (LAN, rin_measurement.py)
-KEITHLEY_2401_PORT = 'COM11'       # e.g. 'COM3'; '' = ask (lists the serial ports). USB adapter (CH340), 2026-10-30
-KEITHLEY_2401_BAUD = 57600         # as set on the 2401 (MENU -> COMMUNICATION -> RS-232); the others are tried as well
+KEITHLEY_2401_PORT = ''            # '' = KEITHLEY_ADDRESSES in rin_measurement.py (one place for the COM port); 'COM3' overrides it
+KEITHLEY_2401_BAUD = None          # None = KEITHLEY_ADDRESSES (as set on the 2401: MENU -> COMMUNICATION -> RS-232)
 HARMONIC_DRIVE_VPP = 3.0           # hard drive; beta ~ 0.3 at 1.2 Vpp (H3 48 dB below H1), ~0.75 at 3 Vpp, ~1 at 4 Vpp (beta ~ drive)
+REUSE_GENERATOR_CHECK = False      # False (normal): every run measures the generator check (SDG -> EF500 -> ESA, with the cable swap).
+                                   # True: the generator data (SDG amplitude, H2, H3 per tone) of the run in GENERATOR_CHECK_FROM are reused
+                                   # and the check and the cable swap are skipped, e.g. after a stopped run. The data do not depend on the
+                                   # detector or the light (4 runs on 2026-11-03/04 agree to 0.03 dB in amplitude), but on the tones,
+                                   # HARMONIC_DRIVE_VPP, the ESA windows and the cabling: refused if a tone or the drive differs
+GENERATOR_CHECK_FROM = (r'C:\Users\Group Login\Documents\Jeppe_Surrow\Characterization\Detector_AM_response'
+                        r'\absolute_AM_response_HP11982A_full_bw\2026-11-04_11-46-33_absolute.h5')   # *_absolute.h5 of an earlier run
 SMALL_DRIVE_VPP = cmp.DRIVE_VPP    # the normal AM drive, linearity check at the first tone
 MODULATOR_MAX_DRIVE_VPP = 4.0      # refuse more than this (4 Vpp into 50 ohm = 16 dBm; modulator maximum RF input 28 dBm)
 CHECKS_AT_EVERY_TONE = False       # attenuation and small-drive checks at every tone (True) or the first one only
@@ -487,6 +496,36 @@ def generator_ref_level():
     return max(HARMONIC_REF_LEVEL_DBM, float(math.ceil(p_dbm + GENERATOR_REF_MARGIN_DB))), p_dbm
 
 
+def load_generator_check(path, tones):
+    """The generator check of an earlier run (its _absolute.h5) for the tones of this run, in the format of
+    generator_check(). Refused if HARMONIC_DRIVE_VPP differs or a tone is missing; warns if a setting that shapes the check
+    (see the tuple below) differs. The ESA windows (rin_comparison_test.py) are not stored: unchanged is assumed."""
+    with h5py.File(path, 'r') as h:
+        drive = float(h.attrs['harmonic_drive_Vpp'])
+        old = json.loads(str(h.attrs.get('settings_json', '{}')))
+        fr = np.asarray(h['generator/frequency_Hz'], float)
+        cols = {k: np.asarray(h['generator/' + k], float) for k in ('v_pk_V', 'h2_dbc', 'h3_dbc')}
+        src = '%s, %s, detector %s' % (os.path.basename(path), h.attrs.get('created', '?'), h.attrs.get('detector', '?'))
+    if not math.isclose(drive, HARMONIC_DRIVE_VPP, rel_tol=1e-9):
+        raise ValueError('GENERATOR_CHECK_FROM: that run used %g Vpp, HARMONIC_DRIVE_VPP is %g Vpp' % (drive, HARMONIC_DRIVE_VPP))
+    gen, missing = {}, []
+    for f in tones:
+        i = np.flatnonzero(np.isclose(fr, f, rtol=1e-9, atol=1e-6))
+        if i.size:
+            gen[f] = {k: float(v[i[0]]) for k, v in cols.items()}
+        else:
+            missing.append(f)
+    if missing:
+        raise ValueError('GENERATOR_CHECK_FROM: no generator data for %s in that file (it has %d tones: %s ... %s)'
+                         % (', '.join(rin._hz(f) for f in missing), fr.size, rin._hz(fr.min()), rin._hz(fr.max())))
+    for k in ('AFG_CH', 'SCALE_BELOW_HZ', 'MIN_RBW_HZ', 'GENERATOR_REF_MARGIN_DB', 'HARMONIC_REF_LEVEL_DBM'):
+        if k in old and old[k] != globals()[k]:
+            bt.warn('GENERATOR_CHECK_FROM: %s was %s in that run, now %s - the generator data may not match' % (k, old[k], globals()[k]))
+    print('Generator check REUSED from %s (%d of %d tones used); the SDG -> ESA measurement and its cable swap are skipped.'
+          % (src, len(gen), fr.size))
+    return gen
+
+
 def generator_check(R, cfg, mod, tones):
     rewire(R, 'CONNECT the SDG output to the EF500 at the ESA input.\n'
               'Unplug the SDG cable at the modulator and plug that same cable into the EF500 (adapters as needed).\n'
@@ -775,6 +814,7 @@ def main():
     try:
         ch = R.channels[0]
         tones, fmax = usable_tones(ch, cfg)
+        gen = load_generator_check(GENERATOR_CHECK_FROM, tones) if REUSE_GENERATOR_CHECK else None   # fails here, before any prompt
         use_level_loss(ch)
         scaled = [f for f in tones if f < SCALE_BELOW_HZ]
         if scaled:
@@ -791,7 +831,8 @@ def main():
         mod = cmp.Modulator(cfg)                              # bias at V_QUAD, SDG off
         LIVE = LivePlot() if LIVE_PLOT else None
         set_light(R, cfg)
-        gen = generator_check(R, cfg, mod, tones)
+        if gen is None:
+            gen = generator_check(R, cfg, mod, tones)
         fit = bias_sweep(R, cfg, mod)
         bt.sweep_done()                                       # prompts beep from here on
         q = fit['v_quad_coarse']
