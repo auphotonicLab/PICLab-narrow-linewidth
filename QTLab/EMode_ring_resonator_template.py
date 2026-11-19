@@ -13,7 +13,7 @@ h_core = 350          # [nm] waveguide core height (fixed for this platform)
 num_modes = 2         # [-] number of supermodes (symmetric + antisymmetric)
 symmetry = 'TE'        # [-] mode symmetry: 'TE' or 'TM'
 
-gap = 1040            # [nm] edge-to-edge gap between the two waveguide cores
+gap = 1340            # [nm] edge-to-edge gap between the two waveguide cores
 d = (w_core + gap) / 2   # centre-to-centre offset of each core from x=0
 
 w_clad = 1500 + d     # [nm] side cladding thickness (SiO2), each side
