@@ -19,3 +19,5 @@ db0b612b524ff639ac68760e1f37448cc1901c1d10ea9c19174ae7ea5725ac25  esa_comparison
 1a79b0e533ff310899dec84325db3a79e1a6e405725fbc8e537e76017dd6ac3a  bias_tee_characterization_stage2_No3/Lab_control.py   (from 2026-10-30_18-33-11_stage2_data.h5, git 2a50ba37ef, dirty True)
 44ea698ba4aa19e74ff935dd33ee768f8ef7d188df12e98b08a5071a8903944c  bias_tee_characterization_stage2_No3/bias_tee_characterization.py   (from 2026-10-30_18-33-11_stage2_data.h5, git 2a50ba37ef, dirty True)
 291b11ef180265cca9b31bbf5ad8bd5e791854514575d8a3d7836ed8a4d2f012  bias_tee_characterization_stage2_No3/bias_tee_utils.py   (from 2026-10-30_18-33-11_stage2_data.h5, git 2a50ba37ef, dirty True)
+91f37694a8a8dc2b1f14565f350940eb4d5e2248f417a04772d6ace79418fce9  repo_a238022/absolute_response_test.py   (lab repository commit a238022; NOT stored with the response data)
+1cbd4329e52440ee8639eab9360379885af1e7d360cae076d498a6ba44d14a8b  repo_a238022/rin_comparison_test.py   (lab repository commit a238022; NOT stored with the response data)

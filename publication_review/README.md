@@ -12,6 +12,11 @@ untouched; the reviewed copy differs from it only in comments, and a script prov
 | `as_run/bias_tee_characterization_stage2_No1/`, `..._No3/`, `..._stage3_No1/`, `..._No3/` | sources stored in the bias tee stage-2 and stage-3 files (commit `2a50ba37`). All four use the same `bias_tee_utils.py` and `Lab_control.py`; `bias_tee_characterization.py` differs only in `SAVE_FOLDER` and `STAGES_TO_RUN` | never |
 | `as_run/esa_comparison/`, `as_run/chain_correction/` | sources stored in the ESA comparison / chain correction files | never |
 | `review_rin_measurement/` | copy of `as_run/rin_measurement/` for your comments | **yes: comments and docstrings only** |
+| `review_bias_tee/` | copy of the bias tee sources that ran (`bias_tee_utils.py` 291b11, `bias_tee_characterization.py`) for your comments | **comments only** |
+| `review_esa_comparison/`, `review_chain_correction/` | copies of `as_run/esa_comparison/`, `as_run/chain_correction/` for your comments | **comments only** |
+| `repo_a238022/` | `absolute_response_test.py` and `rin_comparison_test.py` from the lab repository (commit a238022): the response files store no source, see Part C | never |
+| `review_absolute_response/` | copy of `repo_a238022/` for your comments | **comments only** |
+| `review_logs/` | one log per reviewed section: verdicts, ticked checks, your notes | written from the review page |
 | `SHA256SUMS.txt` | checksum of every as-run file and the h5 it was taken from | never |
 | `check_only_comments_changed.py` | proves a reviewed copy is the same program as the as-run copy | - |
 
@@ -22,9 +27,23 @@ Check after every session:
 It compares the Python syntax trees with docstrings removed (comments never reach the tree). `same code` for
 every file = only comments and docstrings changed.
 
-Not yet in the package:
-- **`absolute_response_test.py`.** Its h5 files (`format: absolute response test h5 v1`) store no source and no git
-  commit. Find the version that ran on 3 Nov (PDA10D2) and 5 Nov (PDA05CF2) on the lab PC / in git history.
+For the other folders: `as_run/bias_tee_characterization_stage2_No3 review_bias_tee`, `as_run/esa_comparison review_esa_comparison`,
+`as_run/chain_correction review_chain_correction`, `repo_a238022 review_absolute_response`.
+
+## Review page
+
+All sections are on the interactive review page "RIN Code Review" (claude.ai artifact, private): code block by block with
+an explanation, a tick-list of checks, your verdict and notes, Ask Claude, a code-unchanged check, and Back / Next between
+sections. Your notes are saved with the page; ask Claude in the chat to write a finished section into this folder (notes as
+`# REVIEW (name, date)` comments in the review copy, a log in `review_logs/`, the sign-off row below).
+
+## Part C provenance (absolute response test)
+
+The response files store no source. The settings stored in the PDA05CF2 file (2026-11-05_17-05-41) match
+`repo_a238022/absolute_response_test.py` exactly. The PDA10D2 file (2026-11-03_12-48-29), which corrects every PDA10D2 RIN
+spectrum, was made with an older uncommitted version: it lacks 5 settings of the committed ones (DC_MISMATCH_MAX,
+DC_TONE_RETRIES, HARD_DETECTOR_FRACTION, START_STABLE_MAX_S, START_STABLE_PCT). Independent check: recompute that table
+from the raw ESA spans in its `_absolute.h5` with the reviewed `analyse_all`.
 
 ## How one session works
 
@@ -59,6 +78,9 @@ Not reviewed line by line, and why (say so in the paper's code statement if need
 
 ### Part B: bias tee characterization (feeds `ac_path_loss_dB` and the DC ratio)
 
+The receiver of all four runs used for the RIN was the Siglent SDS2352X-E scope (MEASUREMENT = 'scope', D50 input, flat-top
+FFT of the records), not the FSW50; B1 therefore includes the scope and SDG drivers in Lab_control.py.
+
 | # | Section | File: lines (stage-3 copy; check against the stage-2 copy) |
 | --- | --- | --- |
 | B1 | Instrument handling (AFG, scope, ESA, Keithley) | bias_tee_utils.py: `Setup` class |
@@ -70,7 +92,7 @@ Note for B1: the FSW50 driver's `SetSpectrumParameters` / `ReadPeakPower` (Lab_c
 
 ### Part C: absolute AM response test (feeds the PDA10D2 / PDA05CF2 response tables)
 
-Script still to be located (see above). Point to check: it removed the bias tee loss **at the detector DC level**
+`repo_a238022/absolute_response_test.py` and the helpers it uses from `rin_comparison_test.py` (provenance above). Point to check: it removed the bias tee loss **at the detector DC level**
 (`ac_path_loss_by_level`), while the RIN code uses the **mean over the DC levels** (`ac_path_loss`). Below about
 1 kHz these differ.
 
@@ -90,13 +112,22 @@ The SDG drivers (`AFG_Siglent` in Lab_control.py: 903-1030) belong to D1.
 - [ ] `noise_bw_factor = 1.065` assumed for both ESAs; confirm for the RBW filters and modes used.
 - [ ] Bias tee calibration chosen as the *newest* file in its folder at run time (rin_utils.py 912-924); the files used are recorded in each h5.
 - [ ] Response table vs RIN code: level-dependent vs mean bias tee loss (Part C).
-- [ ] Output resistance of VIGO and PDA10D2 (the ((50 + R) / 50)^2 factor).
+- [ ] Output resistance of VIGO and PDA10D2 (the ((50 + R) / 50)^2 factor). For a detector with a response table (PDA10D2,
+  PDA05CF2) an error in R_out and in noise_bw_factor cancels on the FSW50 chain, because the response test used the same
+  conversion; it does not cancel for the VIGO / PDA10A2 (no table) or on the FSV30 chain.
+- [ ] Bias tee AC loss from scope tone powers: if reference and tee sweep used different V/div, the scope's gain accuracy
+  between ranges enters the loss (check the stored vdiv per point, mainly below 1 kHz).
+- [ ] ESA correction file: a bin where one pass is below the 10 dB criterion keeps that single pass (np.nanmean), i.e. its
+  path difference.
+- [x] Stored sources are read when the file is written: within each session of the 29 audited files the stored sources are
+  identical (no edits during a series).
 
 ## Sign-off
 
 | Section | Reviewer | Date | Comments rewritten | Independent check done | Findings |
 | --- | --- | --- | --- | --- | --- |
-| A1 | | | | | |
+| A1: ESA_RS_FSW50 | Jeppe Surrow | 2026-11-20 | yes: notes added as `# REVIEW` comments; `check_only_comments_changed.py` passes | `*IDN?` and `INP:COUP? = DC` read back in the h5 | reference level offset 0 dB (screenshot); open: ReadPeakPower max-of-sweeps, answered in B1. Log: `review_logs/A1-FSW50.md` |
+| A1: FSV30, 2450, PM100USB, datetimestring | | | | | |
 | A2 | | | | | |
 | A3 | | | | | |
 | A4 | | | | | |

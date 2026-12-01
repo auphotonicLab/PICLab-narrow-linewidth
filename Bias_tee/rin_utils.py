@@ -899,7 +899,7 @@ def load_dc_cal_h5(path):
     """Stage 3 of the bias tee characterization -> (function V_through_tee -> tee / direct ratio, description)."""
     with h5py.File(path, 'r') as h:
         t = {k: h['table'][k][()] for k in h['table']}
-    ok = np.isfinite(t['tee_mean_V']) & np.isfinite(t['direct_mean_V']) & (np.abs(t['direct_mean_V']) > 0.1)
+    ok = np.isfinite(t['tee_mean_V']) & np.isfinite(t['direct_mean_V']) & (np.abs(t['direct_mean_V']) > 0.1) #Drop 0V calibration level (background noise)
     if not ok.any():
         raise ValueError('%s: no level with both a direct and a through-the-tee reading' % os.path.basename(path))
     vt, ratio = t['tee_mean_V'][ok], t['tee_mean_V'][ok] / t['direct_mean_V'][ok]
@@ -1625,23 +1625,23 @@ def compute_rin(cfg, spec, cal, laser, background=None):
     'binned' holds the same in BINS_PER_DECADE logarithmic bins: laser and background are averaged in each bin FIRST and
     subtracted afterwards, so far fewer points are lost to the background criterion. This is what the plot shows.
     """
-    r_in, r_out = float(cfg.ESA_INPUT_OHM), float(spec['pd_output_ohm'])
+    r_in, r_out = float(cfg.ESA_INPUT_OHM), float(spec['pd_output_ohm'])   # ESA input, detector output impedance
     to_voc2 = r_in * ((r_in + r_out) / r_in) ** 2          # W/Hz at the ESA -> V^2/Hz open circuit
-    k, G, loss_fn = cal['v_per_w'], cal['tia_v_per_a'], cal['loss_fn']
-    dcr = cal['dc_ratio']
+    k, G, loss_fn = cal['v_per_w'], cal['tia_v_per_a'], cal['loss_fn']   # V/W, V/A, f -> dB (tee loss - response error)
+    dcr = cal['dc_ratio']                                  # V through tee / V direct (stage 3), or None
     vfix = (lambda x: x / dcr(x)) if dcr else (lambda x: x)   # Keithley reading through the tee -> reading without it
-    bg_by_index = {s['index']: s for s in (background or [])}
+    bg_by_index = {s['index']: s for s in (background or [])}   # background segments by segment number
     if background:
-        v_dark = float(np.mean([vfix(s['v_dc']) for s in background]))
+        v_dark = float(np.mean([vfix(s['v_dc']) for s in background]))   # dark level: DC with the laser blocked
     else:
-        v_dark = float(spec['dark_offset_V'])
+        v_dark = float(spec['dark_offset_V'])              # no background: dark level from the settings
 
     unc_fn, cal_fn = cal.get('trust_unc_fn'), cal.get('trust_calibrated_fn')
     trust = lambda f: (np.asarray(unc_fn(f), float) if unc_fn else np.full(np.shape(f), np.nan),     # no response table:
                        np.asarray(cal_fn(f), float) if cal_fn else np.zeros(np.shape(f)))             # nothing is calibrated
-    cols = {key: [] for key in ('f', 'rbw', 'esa_dbm', 'bg_dbm', 'psd', 'bg_psd', 'loss_db', 'v_dc')}
+    cols = {key: [] for key in ('f', 'rbw', 'esa_dbm', 'bg_dbm', 'psd', 'bg_psd', 'loss_db', 'v_dc')}   # one array per segment
     for n, s in enumerate(laser):
-        f, enbw = s['f'], spec['noise_bw_factor'] * s['rbw_hz']
+        f, enbw = s['f'], spec['noise_bw_factor'] * s['rbw_hz']   # RBW (ESA read-back) -> noise bandwidth [Hz]
         keep = np.ones(len(f), bool)
         if n + 1 < len(laser) and np.isclose(f[-1], laser[n + 1]['f'][0], rtol=1e-9):
             keep[-1] = False                               # shared boundary point: take it from the next segment
@@ -1652,36 +1652,36 @@ def compute_rin(cfg, spec, cal, laser, background=None):
                                  're-measure the background with the present ESA_SEGMENTS / ESA_POINTS.'
                                  % (s['index'], _hz(b['f'][0]), _hz(b['f'][-1]), _hz(b['rbw_hz']),
                                     _hz(f[0]), _hz(f[-1]), _hz(s['rbw_hz'])))
-            bg_dbm = np.asarray(b['dbm'], float)
+            bg_dbm = np.asarray(b['dbm'], float)           # background trace, same frequency grid
         else:
-            bg_dbm = np.full(len(f), np.nan)
+            bg_dbm = np.full(len(f), np.nan)               # no background: NaN
         cols['f'].append(f[keep])
         cols['rbw'].append(np.full(keep.sum(), s['rbw_hz']))
-        cols['esa_dbm'].append(np.asarray(s['dbm'], float)[keep])
+        cols['esa_dbm'].append(np.asarray(s['dbm'], float)[keep])       # as measured: dBm in the RBW
         cols['bg_dbm'].append(bg_dbm[keep])
-        cols['psd'].append(_dbm_to_w(s['dbm'])[keep] / enbw)
+        cols['psd'].append(_dbm_to_w(s['dbm'])[keep] / enbw)           # dBm -> W, / noise bandwidth -> W/Hz at the ESA
         cols['bg_psd'].append(_dbm_to_w(bg_dbm)[keep] / enbw)
-        cols['loss_db'].append(np.asarray(loss_fn(f), float)[keep])
-        cols['v_dc'].append(np.full(keep.sum(), vfix(s['v_dc'])))
-    c = {key: np.concatenate(v) for key, v in cols.items()}
+        cols['loss_db'].append(np.asarray(loss_fn(f), float)[keep])    # correction [dB] at each frequency
+        cols['v_dc'].append(np.full(keep.sum(), vfix(s['v_dc'])))     # this segment's DC level, tee-corrected
+    c = {key: np.concatenate(v) for key, v in cols.items()}             # segments joined: one long array per column
 
     v = c['v_dc'] - v_dark                                  # Hi-Z voltage caused by the light, per point
-    v_mean = float(np.mean([vfix(s['v_dc']) for s in laser])) - v_dark
+    v_mean = float(np.mean([vfix(s['v_dc']) for s in laser])) - v_dark   # mean over all segments
     if abs(v_mean) < cfg.MIN_SIGNAL_V:
         raise RuntimeError('Channel %s: DC signal is only %.4f V above the dark level (%.4f V) - no light on the detector, '
                            'or the Keithley is not connected to the bias tee DC port?' % (spec['name'], v_mean, v_dark))
     if v_mean < 0:                                         # RIN = S / V^2 does not care about the sign, but say so
         print('NOTE [%s]: the DC level with light (%.4f V) is BELOW the dark level (%.4f V): a detector with a negative-going '
               'output - or the background was taken with light on the detector.' % (spec['name'], v_mean + v_dark, v_dark))
-    gain = 10 ** (c['loss_db'] / 10.0) * to_voc2
+    gain = 10 ** (c['loss_db'] / 10.0) * to_voc2          # correction in linear power x open-circuit conversion
     voc_raw = c['psd'] * gain                              # V^2/Hz, as measured
     voc_bg = c['bg_psd'] * gain
     have_bg = np.isfinite(voc_bg)
-    above = c['psd'] >= c['bg_psd'] * 10 ** (cfg.MIN_ABOVE_BACKGROUND_DB / 10.0)
-    voc = np.where(have_bg, np.where(above, voc_raw - voc_bg, np.nan), voc_raw)
+    above = c['psd'] >= c['bg_psd'] * 10 ** (cfg.MIN_ABOVE_BACKGROUND_DB / 10.0)   # check if far enough above the background
+    voc = np.where(have_bg, np.where(above, voc_raw - voc_bg, np.nan), voc_raw)    # background subtracted (linear)
 
-    rin_raw, rin, floor = voc_raw / v ** 2, voc / v ** 2, voc_bg / v ** 2
-    i_pd = abs(v_mean) / float(G) if G else np.nan
+    rin_raw, rin, floor = voc_raw / v ** 2, voc / v ** 2, voc_bg / v ** 2         # RIN = S_voc / V^2 [1/Hz]
+    i_pd = abs(v_mean) / float(G) if G else np.nan         # photocurrent, for the shot-noise level
     res = {'f': c['f'], 'rbw': c['rbw'], 'esa_dbm': c['esa_dbm'], 'bg_dbm': c['bg_dbm'], 'loss_db': c['loss_db'],
            'v_dc': c['v_dc'], 'psd_dbm_hz': _db(c['psd'] * 1e3), 'bg_psd_dbm_hz': _db(c['bg_psd'] * 1e3),
            'opt_psd_w2_hz': voc / k ** 2, 'opt_psd_raw_w2_hz': voc_raw / k ** 2,
@@ -1696,7 +1696,7 @@ def compute_rin(cfg, spec, cal, laser, background=None):
     res['unc_db'], res['calibrated'] = trust(c['f'])        # detector response: uncertainty [dB] and 1 = calibrated, 0 = not
 
     if cfg.BINS_PER_DECADE:
-        fb, raw_b = log_bin(c['f'], rin_raw, cfg.BINS_PER_DECADE)
+        fb, raw_b = log_bin(c['f'], rin_raw, cfg.BINS_PER_DECADE)   # binned in linear units, not dB
         floor_b = log_bin(c['f'], floor, cfg.BINS_PER_DECADE)[1]
         psd_b = log_bin(c['f'], c['psd'], cfg.BINS_PER_DECADE)[1]
         bg_psd_b = log_bin(c['f'], c['bg_psd'], cfg.BINS_PER_DECADE)[1]
@@ -1704,7 +1704,7 @@ def compute_rin(cfg, spec, cal, laser, background=None):
         fb, raw_b, floor_b, psd_b, bg_psd_b = c['f'], rin_raw, floor, c['psd'], c['bg_psd']
     with np.errstate(invalid='ignore'):
         above_b = raw_b >= floor_b * 10 ** (cfg.MIN_ABOVE_BACKGROUND_DB / 10.0)
-    rin_b = np.where(np.isfinite(floor_b), np.where(above_b, raw_b - floor_b, np.nan), raw_b)
+    rin_b = np.where(np.isfinite(floor_b), np.where(above_b, raw_b - floor_b, np.nan), raw_b)   # subtracted after binning
     res['binned'] = {'f': fb, 'rin_raw_db': _db(raw_b), 'rin_db': _db(rin_b), 'floor_db': _db(floor_b),
                      'psd_dbm_hz': _db(psd_b * 1e3), 'bg_psd_dbm_hz': _db(bg_psd_b * 1e3)}
     res['binned']['unc_db'], res['binned']['calibrated'] = trust(fb)

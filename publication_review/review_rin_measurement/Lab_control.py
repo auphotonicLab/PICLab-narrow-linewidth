@@ -1585,11 +1585,17 @@ class ESA_RS_FSW50:  # R&S FSW50 (USB product ID 0x00CB); formerly misnamed ESA_
         alive = self.instr.query('*IDN?')
         self.instr.read_termination = '\n'
         self.instr.write_termination = '\n'
+        # REVIEW (J. Surrow, 2026-11-20): timeout is 1800 s, set by rin_measurement.py (ESA_TIMEOUT_MS = 1800000) and
+        #     passed to rin_utils via cfg. cfg is built from the globals of the script that calls it, mostly
+        #     rin_measurement.py, and passed to rin_utils. Based on the channels and ESA selected, rin_utils opens the
+        #     corresponding ESA class, which connects to the ESA using Lab_control.py.
         self.instr.timeout = 10000
         #if alive != 0:
             #print('ESA_RS_FSW50 is alive')
             #print(alive)
 
+        # REVIEW (J. Surrow, 2026-11-20): the settings stored here are only used when SetSpectrum is called, which
+        #     rin_utils does not do.
         self.spanFreq = spanFreq
         self.centerFreq = centerFreq
         self.videoBW = videoBW
@@ -1597,6 +1603,9 @@ class ESA_RS_FSW50:  # R&S FSW50 (USB product ID 0x00CB); formerly misnamed ESA_
         self.dataPointsInSweep = dataPointsInSweep
         self.sweepCount = sweepCount #Number of sweeps used for the traces. If the trace configuration "Average" is used, it also determines the number of averaging procedures. 
         
+        # REVIEW (J. Surrow, 2026-11-20): reference level is set to -10 dBm on both ESAs (FSW50 + FSV30). Input
+        #     attenuation (auto) is 0 dB on the FSW50 and 10 dB on the FSV30; the reference level offset is 0 dB on
+        #     both.
         #self.instr.write('*RST')                                #Reset
         self.instr.write('SYST:DISP:UPD ON')                    #Show on ESA display as well
         self.instr.write('INIT:CONT OFF')                       #Single sweep
@@ -1692,6 +1701,8 @@ class ESA_RS_FSW50:  # R&S FSW50 (USB product ID 0x00CB); formerly misnamed ESA_
     def SetCoupling(self, coupling='DC'):
         # RF input coupling (FSW default is AC). WARNING (R&S FSW manual): with DC coupling you must protect the
         # input from DC voltage yourself - see the data sheet for the maximum DC voltage. AC coupling distorts very low frequencies.
+        # REVIEW (J. Surrow, 2026-11-20): DC coupling: 2 Hz - 50 GHz, AC coupling: 10 MHz - 50 GHz. 0 V DC at the input
+        #     when DC coupled.
         coupling = str(coupling).upper()
         if coupling not in ('AC', 'DC'):
             raise AttributeError("SetCoupling requires 'AC' or 'DC', got '%s'" % coupling)

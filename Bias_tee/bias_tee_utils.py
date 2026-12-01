@@ -349,7 +349,7 @@ def tone_spectrum(volt, dt, f0, load=50.0):
     w = flattop(n)
     amp = 2.0 * np.abs(np.fft.rfft(v * w)) / np.sum(w)          # volt peak per bin
     f = np.fft.rfftfreq(n, dt)
-    df = f[1] - f[0]
+    df =f f[1] - f[0]
     sel = np.where(np.abs(f - f0) <= max(0.05 * f0, 8 * df))[0]
     k = sel[np.argmax(amp[sel])]
     vpk = amp[k]
